@@ -20,7 +20,9 @@ import os
 import re
 import shutil
 import subprocess
+import urllib.parse
 import urllib.request
+from uuid import uuid4
 from datetime import date, datetime, timedelta, timezone
 
 import openpyxl
@@ -98,6 +100,66 @@ def upload_via_apps_script_webhook(file_paths):
         if not res_json.get("ok"):
             raise RuntimeError(f"Error al subir a Google Drive: {res_txt}")
     return True
+
+
+def upload_via_drive_api(pdf_path, oauth_config):
+    """Actualiza el PDF del día en su carpeta de Drive mediante OAuth."""
+    credentials = json.loads(oauth_config)
+    folder_id = "1nKkR6gJD0jCdrYrsA2M1KYnCkifTZnWK"
+    token_data = urllib.parse.urlencode({
+        "grant_type": "refresh_token",
+        "client_id": credentials["client_id"],
+        "client_secret": credentials["client_secret"],
+        "refresh_token": credentials["refresh_token"],
+    }).encode()
+    token_req = urllib.request.Request("https://oauth2.googleapis.com/token", data=token_data)
+    with urllib.request.urlopen(token_req, timeout=30) as response:
+        token = json.load(response)["access_token"]
+
+    headers = {"Authorization": f"Bearer {token}"}
+    name = os.path.basename(pdf_path)
+    query = urllib.parse.urlencode({
+        "q": f"'{folder_id}' in parents and name = '{name}' and trashed = false",
+        "fields": "files(id),nextPageToken",
+        "pageSize": 2,
+        "supportsAllDrives": "true",
+        "includeItemsFromAllDrives": "true",
+    })
+    req = urllib.request.Request(f"https://www.googleapis.com/drive/v3/files?{query}", headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as response:
+        matches = json.load(response)
+    files = matches["files"]
+    if len(files) > 1 or matches.get("nextPageToken"):
+        raise RuntimeError("Drive contiene más de un PDF con el mismo nombre diario.")
+
+    with open(pdf_path, "rb") as pdf_file:
+        pdf = pdf_file.read()
+    if not pdf.startswith(b"%PDF-"):
+        raise RuntimeError("El archivo generado no es un PDF válido.")
+    url = "https://www.googleapis.com/upload/drive/v3/files"
+    if files:
+        file_id = urllib.parse.quote(files[0]["id"], safe="")
+        req = urllib.request.Request(
+            f"{url}/{file_id}?uploadType=media&supportsAllDrives=true&fields=id",
+            data=pdf, headers={**headers, "Content-Type": "application/pdf"}, method="PATCH",
+        )
+    else:
+        boundary = uuid4().hex
+        metadata = json.dumps({"name": name, "parents": [folder_id], "mimeType": "application/pdf"})
+        body = (
+            f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+            f"{metadata}\r\n--{boundary}\r\nContent-Type: application/pdf\r\n\r\n"
+        ).encode() + pdf + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(
+            f"{url}?uploadType=multipart&supportsAllDrives=true&fields=id",
+            data=body, headers={**headers, "Content-Type": f"multipart/related; boundary={boundary}"},
+            method="POST",
+        )
+
+    with urllib.request.urlopen(req, timeout=90) as response:
+        if not json.load(response).get("id"):
+            raise RuntimeError("Drive API no confirmó el archivo guardado.")
+    print(f"Google Drive confirmó la subida directa de {name}")
 
 
 def limpiar_archivos_antiguos(today_date, dias_retencion=7):
@@ -2146,9 +2208,12 @@ def build_unified_report():
 
     limpiar_archivos_antiguos(today_date, dias_retencion=7)
 
-    upload_via_apps_script_webhook([
-        (local_pdf, "application/pdf"),
-    ])
+    drive_oauth = os.environ.get("DRIVE_OAUTH_JSON", "").strip()
+    if drive_oauth:
+        upload_via_drive_api(local_pdf, drive_oauth)
+    elif not upload_via_apps_script_webhook([(local_pdf, "application/pdf")]):
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            raise RuntimeError("No se configuró un destino de Drive para el PDF.")
 
     return local_pdf
 

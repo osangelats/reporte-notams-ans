@@ -2,35 +2,69 @@ name: Reporte Diario NOTAMs ANS
 
 on:
   schedule:
-    # Respaldo Lunes a Viernes ~9:00 AM hora Lima (13:53 UTC); disparo principal puntual desde Google Apps Script
-    - cron: '53 13 * * 1-5'
-  # Permite ejecutarlo manualmente o desde Google Apps Script en cualquier momento
+    - cron: '47 13 * * 1-5' # 08:47 Lima / 07:47 Guatemala
+    - cron: '13 14 * * 1-5' # Respaldo: 09:13 Lima / 08:13 Guatemala
   workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: reporte-diario-notam
+  cancel-in-progress: false
 
 jobs:
   generar-reporte:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
+      - name: Verificar si el respaldo debe ejecutarse
+        id: respaldo
+        if: github.event.schedule == '13 14 * * 1-5'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          inicio="$(TZ=America/Lima date +%F)T05:00:00Z"
+          if ! ejecuciones="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/reporte_notams.yml/runs" \
+            -f event=schedule -f status=success -f branch="$GITHUB_REF_NAME" -f created=">=$inicio" -f per_page=1 \
+            --jq '.total_count')"; then
+            echo "::warning::No se pudo verificar el historial. Se ejecutará el respaldo."
+            exit 0
+          fi
+          if [ "$ejecuciones" -gt 0 ]; then
+            echo "omitir=true" >> "$GITHUB_OUTPUT"
+            echo "El reporte programado de hoy ya se generó y guardó en Drive."
+          fi
+
       - name: Descargar repositorio
+        if: steps.respaldo.outputs.omitir != 'true'
         uses: actions/checkout@v4
 
       - name: Configurar Python
+        if: steps.respaldo.outputs.omitir != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Instalar dependencias
+        if: steps.respaldo.outputs.omitir != 'true'
         run: pip install openpyxl
 
       - name: Generar PDF unificado y subir a Google Drive
+        id: generar
+        if: steps.respaldo.outputs.omitir != 'true'
         env:
+          DRIVE_OAUTH_JSON: ${{ secrets.DRIVE_OAUTH_JSON }}
           DRIVE_WEBHOOK_URL: ${{ secrets.DRIVE_WEBHOOK_URL }}
           DRIVE_WEBHOOK_SECRET: ${{ secrets.DRIVE_WEBHOOK_SECRET }}
         run: python generar_reporte_unificado.py
 
       - name: Adjuntar PDF para descarga directa
+        if: (!cancelled()) && (steps.generar.outcome == 'success' || steps.generar.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
           name: reporte-notams-ans
           path: REPORTE NOTAMS/*REPORTE NOTAMS ANS.pdf
+          if-no-files-found: error
           retention-days: 7
