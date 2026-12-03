@@ -1,0 +1,77 @@
+name: Prueba NOTAM del 2 de diciembre
+
+on:
+  schedule:
+    - cron: '50 2 3 12 *' # 2 dic 20:50 Guatemala / 21:50 Lima
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reporte-diario-notam
+  cancel-in-progress: false
+
+jobs:
+  prueba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Limitar la prueba a la fecha solicitada
+        id: fecha
+        run: |
+          if [ "$(date -u +%F)" = "2026-12-03" ]; then
+            echo "ejecutar=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.fecha.outputs.ejecutar == 'true'
+      - uses: actions/setup-python@v5
+        if: steps.fecha.outputs.ejecutar == 'true'
+        with:
+          python-version: '3.12'
+      - name: Generar PDF de prueba con CTNAV
+        id: pdf
+        if: steps.fecha.outputs.ejecutar == 'true'
+        run: |
+          pip install openpyxl
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from tempfile import mkdtemp
+          import generar_reporte_unificado as report
+
+          os.environ.pop("GITHUB_ACTIONS", None)
+          report.DRIVE_OUT_DIR = mkdtemp(prefix="notam-prueba-local-")
+          pdf = Path(report.build_unified_report())
+          if not pdf.read_bytes().startswith(b"%PDF-"):
+              raise RuntimeError("El archivo generado no es un PDF válido.")
+          output = Path("prueba-notam.pdf")
+          pdf.rename(output)
+          PY
+      - name: Adjuntar PDF de la prueba
+        if: steps.pdf.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: prueba-notam-20261202
+          path: prueba-notam.pdf
+          if-no-files-found: error
+          retention-days: 7
+      - name: Guardar copia de prueba en Drive
+        if: steps.pdf.outcome == 'success'
+        env:
+          DRIVE_OAUTH_JSON: ${{ secrets.DRIVE_OAUTH_JSON }}
+          DRIVE_WEBHOOK_URL: ${{ secrets.DRIVE_WEBHOOK_URL }}
+          DRIVE_WEBHOOK_SECRET: ${{ secrets.DRIVE_WEBHOOK_SECRET }}
+        run: |
+          cp prueba-notam.pdf 'PRUEBA 261202 2050 REPORTE NOTAMS ANS.pdf'
+          python - <<'PY'
+          import os
+          from generar_reporte_unificado import upload_via_apps_script_webhook, upload_via_drive_api
+
+          pdf = "PRUEBA 261202 2050 REPORTE NOTAMS ANS.pdf"
+          oauth = os.environ.get("DRIVE_OAUTH_JSON", "").strip()
+          if oauth:
+              upload_via_drive_api(pdf, oauth)
+          elif not upload_via_apps_script_webhook([(pdf, "application/pdf")]):
+              raise RuntimeError("Drive no está configurado; el PDF sigue disponible en Artifacts.")
+          PY
