@@ -48,6 +48,8 @@ def find_browser_exe():
             return candidate
     raise RuntimeError("No se encontró Google Chrome ni Microsoft Edge para renderizar el PDF.")
 
+EXCLUDED_REPORT_ICAOS = {"SPEP", "SPID"}
+
 LIMA_TZ = timezone(timedelta(hours=-5))
 
 
@@ -471,6 +473,47 @@ def extract_local_slot_spjc(n_obj):
     return "Horario publicado"
 
 
+# Ejes referenciales de calles con geometría completa disponible en el plano base.
+FULL_TAXIWAY_SEGMENTS = {
+    "SPJC": {"M": [(810, 476, 1412, 292)]},
+    "SPZO": {
+        "A": [(846, 153, 887, 148), (887, 148, 1001, 82)],
+        "B": [(780, 82, 780, 153)],
+        "C": [(400, 153, 672, 153)],
+        "D": [(429, 82, 404, 104), (404, 104, 400, 153)],
+    },
+}
+
+
+def full_taxiway_impact(icao, item_e):
+    """Reconoce afectaciones cuyo sujeto es una calle completa sin límites publicados."""
+    clause = item_e.upper().split(".", 1)[0]
+    match = re.match(
+        r"^TWY ([A-Z][0-9]?) (CLSD|CERRAD[AO]|RESTRICTED|RESTRINGID[AO]|NOT AVBL)(?= |$)(.*)",
+        clause,
+    )
+    if not match:
+        return None
+    twy, status, tail = match.groups()
+    if re.search(r"\b(?:BTN|BETWEEN|FM|FROM|TIL|UNTIL|ENTRE|DESDE|HASTA|PORTION|TRAMO|EXC|EXCEPT)\b", tail):
+        return None
+    segments = FULL_TAXIWAY_SEGMENTS.get(icao, {}).get(twy)
+    if not segments:
+        return None
+    restricted = status in ("RESTRICTED", "RESTRINGIDA", "RESTRINGIDO") or (
+        status == "NOT AVBL" and tail.lstrip().startswith("FOR ")
+    )
+    return ("restriction" if restricted else "red", segments)
+
+
+def render_taxiway_impact(tone, segments):
+    stroke = 'stroke="#ef4444" stroke-opacity="0.50" stroke-dasharray="24 10"' if tone == "restriction" else 'stroke="#c53929" stroke-opacity="0.78"'
+    return "".join(
+        f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" {stroke} stroke-width="18" stroke-linecap="butt"/>'
+        for x1, y1, x2, y2 in segments
+    )
+
+
 def classify_spjc_day_surface(n_obj):
     """
     Clasifica dinámicamente cualquier NOTAM diurno del área de movimiento de SPJC:
@@ -488,6 +531,11 @@ def classify_spjc_day_surface(n_obj):
     else:
         f_rng = ""
     slot = extract_local_slot_spjc(n_obj)
+
+    impact = full_taxiway_impact("SPJC", u)
+    if impact:
+        tone, segments = impact
+        return ("Calles de rodaje", translate_icao_to_spanish(n_obj), f_rng, slot, tone, "seg", segments)
 
     if "CLSD" in u:
         if "16L/34R" in u:
@@ -541,6 +589,11 @@ def classify_spjc_night_surface(n_obj):
     else:
         f_rng = ""
     slot = extract_local_slot_spjc(n_obj)
+
+    impact = full_taxiway_impact("SPJC", u)
+    if impact:
+        tone, segments = impact
+        return ("Calles de rodaje", translate_icao_to_spanish(n_obj), f_rng, slot, tone, "seg", segments)
 
     if "GATE TRANSFER U2" in u:
         return ("Puertas U", "Puerta U2", f_rng, slot, "red", "seg", [(1220, 628, 1235, 676)])
@@ -796,6 +849,22 @@ def build_spjc_svg_base_labels():
     return "\n".join(out)
 
 
+def render_runway_procedure(x1, y1, x2, y2, width):
+    return (
+        f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="#1d4ed8" '
+        f'stroke-width="{width}" stroke-opacity="0.58" stroke-linecap="butt"/>'
+    )
+
+
+def build_spjc_runway_procedure_overlays(active):
+    overlays = []
+    if "A3424/26" in active or "A3481/26" in active:
+        overlays.append(render_runway_procedure(186, 548, 1658, 124, 24))
+    if "A3424/26" in active:
+        overlays.append(render_runway_procedure(38, 1132, 1510, 704, 24))
+    return "".join(overlays)
+
+
 def build_spjc_procedure_overlays(active):
     """Procedimientos y restricciones continuas vigentes sobre el plano SPJC."""
     out = []
@@ -820,10 +889,9 @@ def build_spjc_procedure_overlays(active):
                 f'<text x="{x+dx:.1f}" y="{y+dy:.1f}" class="pin-lbl">P3</text>'
             )
     if "A3424/26" in active:
-        for x, y, dx, dy in [(620, 422, 16, -12), (650, 954, 16, 26)]:
+        for x, y in [(636, 410), (666, 980)]:
             out.append(
-                f'<circle cx="{x}" cy="{y}" r="11" fill="#1d4ed8" stroke="#ffffff" stroke-width="3"/>'
-                f'<text x="{x+dx}" y="{y+dy}" class="pin-lbl">P4</text>'
+                f'<text x="{x}" y="{y}" class="pin-lbl">P4</text>'
             )
     if "A3341/26" in active:
         x, y = 335, 1046
@@ -843,7 +911,6 @@ def build_spjc_procedure_overlays(active):
         )
     if "A3481/26" in active:
         out.append(
-            '<circle cx="365" cy="496" r="11" fill="#1d4ed8" stroke="#ffffff" stroke-width="3"/>'
             '<text x="381" y="489" class="pin-lbl">P8</text>'
         )
     if "A3881/26" in active:
@@ -859,7 +926,7 @@ def render_spjc_day_canvas(active, bg_uri, day_items, today_date, cutoff_local_d
     Plano oficial SPJC Día siguiendo convención estricta:
     - Cierres: toda la superficie cerrada en ROJO sólido.
     - Obras: puntos aproximados en AMARILLO.
-    - Procedimientos: puntos aproximados en AZUL (P1–P8).
+    - Procedimientos: trazos azules en pistas completas y puntos azules en ubicaciones específicas.
     """
     overlays = []
     for nid, cat, zone_lbl, f_rng, slot, tone, geom_type, coords in day_items:
@@ -873,6 +940,8 @@ def render_spjc_day_canvas(active, bg_uri, day_items, today_date, cutoff_local_d
                 '<line x1="38" y1="1132" x2="1510" y2="704" stroke="#c53929" stroke-width="28" stroke-opacity="0.65" stroke-linecap="butt"/>'
                 '<line x1="38" y1="1132" x2="1510" y2="704" stroke="#991b1b" stroke-width="5"/>'
             )
+        elif geom_type == "seg":
+            overlays.append(render_taxiway_impact(tone, coords))
         elif geom_type == "pts":
             col = "#facc15" if tone == "yellow" else ("#1d4ed8" if tone == "blue" else "#c53929")
             for px, py in coords:
@@ -900,7 +969,7 @@ def render_spjc_day_canvas(active, bg_uri, day_items, today_date, cutoff_local_d
             for nid, cat, zone_lbl, f_rng, _, tone, _, _ in s_items:
                 is_new = is_red_notam(active[nid], today_date, cutoff_local_dt)
                 b_new = ' <span class="badge-new">N</span>' if is_new else ""
-                chip_cls = "uchip-yellow" if tone == "yellow" else ("uchip-blue" if tone == "blue" else "uchip-red")
+                chip_cls = "uchip-yellow" if tone == "yellow" else ("uchip-blue" if tone == "blue" else ("uchip-restriction" if tone == "restriction" else "uchip-red"))
                 dt_part = f' <span class="uchip-dt">({html.escape(f_rng)})</span>' if f_rng else ""
                 rows_html.append(
                     f'<span class="uchip {chip_cls}"><a href="#{anchor_id(nid)}" class="notam-link">{html.escape(nid)}</a>{b_new} '
@@ -930,6 +999,7 @@ def render_spjc_day_canvas(active, bg_uri, day_items, today_date, cutoff_local_d
     <div class="canvas-wrap">
       <svg viewBox="0 15 1800 1165" class="canvas-svg" xmlns="http://www.w3.org/2000/svg">
         <image href="{bg_uri}" x="0" y="0" width="1800" height="1200"/>
+        {build_spjc_runway_procedure_overlays(active)}
         {''.join(overlays)}
         {build_spjc_procedure_overlays(active)}
         {build_spjc_svg_base_labels()}
@@ -944,7 +1014,7 @@ def render_spjc_night_canvas(active, bg_uri, night_items, today_date, cutoff_loc
     Plano oficial SPJC Noche siguiendo convención estricta:
     - Cierres: abarcan toda la superficie cerrada en ROJO sólido (RWY, tramos TWY M y puertas de transferencia).
     - Obras: puntos aproximados en AMARILLO (ej. franja RWY 16R/34L).
-    - Procedimientos: puntos aproximados en AZUL (P1–P8).
+    - Procedimientos: trazos azules en pistas completas y puntos azules en ubicaciones específicas.
     """
     overlays = []
     drawn_rwy_16r = False
@@ -958,10 +1028,7 @@ def render_spjc_night_canvas(active, bg_uri, night_items, today_date, cutoff_loc
                 '<line x1="38" y1="1132" x2="1510" y2="704" stroke="#991b1b" stroke-width="5"/>'
             )
         elif geom_type == "seg":
-            for x1, y1, x2, y2 in coords:
-                overlays.append(
-                    f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="#c53929" stroke-width="18" stroke-opacity="0.78" stroke-linecap="butt"/>'
-                )
+            overlays.append(render_taxiway_impact(tone, coords))
 
     for nid, cat, zone_lbl, f_rng, slot, tone, geom_type, coords in night_items:
         if geom_type == "pts":
@@ -975,7 +1042,7 @@ def render_spjc_night_canvas(active, bg_uri, night_items, today_date, cutoff_loc
         by_slot.setdefault(item[4], []).append(item)
 
     slot_blocks_html = []
-    cat_order = ["RWY / Franja 16R", "Tramos TWY M", "Puertas M1–M4", "Puertas U"]
+    cat_order = ["RWY / Franja 16R", "Tramos TWY M", "Puertas M1–M4", "Puertas U", "Calles de rodaje"]
     for slot_lbl, s_items in by_slot.items():
         rows_html = []
         for cat in cat_order:
@@ -986,7 +1053,7 @@ def render_spjc_night_canvas(active, bg_uri, night_items, today_date, cutoff_loc
             for nid, _, zone_lbl, f_rng, _, tone, _, _ in c_items:
                 is_new = is_red_notam(active[nid], today_date, cutoff_local_dt)
                 b_new = '<span class="badge-new">N</span>' if is_new else ""
-                cls_chip = "uchip-yellow" if tone == "yellow" else ("uchip-blue" if tone == "blue" else "uchip-red")
+                cls_chip = "uchip-yellow" if tone == "yellow" else ("uchip-blue" if tone == "blue" else ("uchip-restriction" if tone == "restriction" else "uchip-red"))
                 dt_part = f' <span class="uchip-dt">({html.escape(f_rng)})</span>' if f_rng else ""
                 chips.append(
                     f'<span class="uchip {cls_chip}"><a href="#{anchor_id(nid)}" class="notam-link">{html.escape(nid)}</a>{b_new} '
@@ -1009,6 +1076,7 @@ def render_spjc_night_canvas(active, bg_uri, night_items, today_date, cutoff_loc
     <div class="canvas-wrap">
       <svg viewBox="0 15 1800 1165" class="canvas-svg" xmlns="http://www.w3.org/2000/svg">
         <image href="{bg_uri}" x="0" y="0" width="1800" height="1200"/>
+        {build_spjc_runway_procedure_overlays(active)}
         {''.join(overlays)}
         {build_spjc_procedure_overlays(active)}
         {build_spjc_svg_base_labels()}
@@ -1023,7 +1091,7 @@ def render_spzo_canvas(active, bg_uri, spzo_specs, today_date, cutoff_local_dt):
     Plano oficial AD 2 SPZO 09 de CUSCO · SPZO:
     - Cierres (ej. A3707/26): toda la superficie cerrada en ROJO sólido.
     - Obras / precaución pavimento (ej. A3711/26): punto aproximado en AMARILLO.
-    - Procedimientos / restricciones operativas (ej. A3740/26 giro 180°): puntos aproximados en AZUL.
+    - Procedimientos: trazos azules en pistas completas y puntos azules en ubicaciones específicas.
     """
     overlays = []
     if "A3874/26" in active:
@@ -1035,12 +1103,18 @@ def render_spzo_canvas(active, bg_uri, spzo_specs, today_date, cutoff_local_dt):
             '<line x1="455" y1="152" x2="735" y2="152" stroke="#c53929" stroke-width="20" stroke-opacity="0.72" stroke-linecap="butt"/>'
         )
     if "A3740/26" in active:
-        for bx, by in [(180, 70), (970, 72), (1760, 74)]:
-            overlays.append(f'<circle cx="{bx}" cy="{by}" r="11" fill="#1d4ed8" stroke="#ffffff" stroke-width="2.8"/>')
+        overlays.append(render_runway_procedure(74, 68, 1870, 77, 21))
     if "A3711/26" in active:
         overlays.append(
             '<circle cx="527" cy="148" r="11" fill="#facc15" stroke="#ffffff" stroke-width="2.8"/>'
         )
+
+    for spec in spzo_specs:
+        if spec:
+            item_e = extract_item_e(active[spec[0]].get("icaoMessage", ""))
+            impact = full_taxiway_impact("SPZO", item_e)
+            if impact:
+                overlays.append(render_taxiway_impact(*impact))
 
     labels = [
         ("10", 45.6 * 2.0, 198.1 * 0.29, "rwy-end"),
@@ -1071,7 +1145,7 @@ def render_spzo_canvas(active, bg_uri, spzo_specs, today_date, cutoff_local_dt):
         for nid, title, body, sched, tone in items:
             b_new = ' <span class="badge-new">NUEVO</span>' if is_red_notam(active[nid], today_date, cutoff_local_dt) else ""
             desde_loc = fmt_local_short(active[nid].get("startDate"))
-            link_col = "#b91c1c" if tone == "red" else ("#1d4ed8" if tone == "blue" else "#854d0e")
+            link_col = "#b91c1c" if tone in ("red", "restriction") else ("#1d4ed8" if tone == "blue" else "#854d0e")
             rows.append(
                 f'<tr><td class="uleg-cat" style="width:19%;"><a href="#{anchor_id(nid)}" style="color:{link_col}; text-decoration:underline; font-size:8.5px; font-weight:800;">{html.escape(nid)}</a>{b_new} · <strong>{html.escape(title)}</strong></td>'
                 f'<td class="uleg-chips" style="font-size:8.2px; padding:4.5px 8px;">{html.escape(body)} <span class="uchip-dt" style="font-size:7.6px;">(Desde {desde_loc} HL)</span></td></tr>'
@@ -1114,6 +1188,11 @@ def card_link(nid, title, body, sched, tone="red", badge=None):
 
 def build_unified_report():
     active, now_utc, last_sync, filtered_expired = fetch_strictly_active_notams()
+    active = {
+        nid: notam
+        for nid, notam in active.items()
+        if str(notam.get("facilityDesignator", "")).strip().upper() not in EXCLUDED_REPORT_ICAOS
+    }
     now_local = now_utc.astimezone(LIMA_TZ)
     today_date = now_local.date()
     yymmdd = now_local.strftime("%y%m%d")
@@ -1344,6 +1423,9 @@ def build_unified_report():
                 sched = f"Vig: {fmt_local_short(n_obj.get('startDate'))} - {fmt_local_short(n_obj.get('endDate'))} LOCAL"
                 u_spzo = msg_e.upper()
                 tn_spzo = "red" if "CLSD" in u_spzo else ("yellow" if ("WIP" in u_spzo or "DEPRESSION" in u_spzo or "CTN" in u_spzo) else "blue")
+                impact = full_taxiway_impact("SPZO", msg_e)
+                if impact:
+                    tn_spzo = impact[0]
                 extra_spzo_cards.append((nid, "RWY / TWY", translate_icao_to_spanish(n_obj), sched, tn_spzo))
             continue
 
@@ -1843,7 +1925,8 @@ def build_unified_report():
     border-left: 2.5px solid #c53929;
     background: #fffafa;
   }}
-  .uchip-red .notam-link {{ color: #b91c1c; text-decoration: underline; font-weight: 800; }}
+  .uchip-restriction {{ border-color: #fca5a5; border-left: 2.5px dashed #ef4444; background: #fffafa; }}
+  .uchip-red .notam-link, .uchip-restriction .notam-link {{ color: #b91c1c; text-decoration: underline; font-weight: 800; }}
   .uchip-yellow {{
     border-color: #fde047;
     border-left: 2.5px solid #facc15;
@@ -2045,7 +2128,7 @@ def build_unified_report():
   </div>
 
   <div class="legend-bar">
-    <div><span class="dot-r">■ ROJO:</span> cierre (superficie cerrada completa) &nbsp;|&nbsp; <span class="dot-a">● AMARILLO:</span> obras / precaución (puntos aprox.) &nbsp;|&nbsp; <span class="dot-b">● AZUL:</span> procedimientos (puntos aprox.) &nbsp;|&nbsp; <span class="dot-restriction">┄ ROJO TENUE:</span> restricción de rodaje &nbsp;|&nbsp; Clic en cada código NOTAM para texto OACI.</div>
+    <div><span class="dot-r">■ ROJO:</span> cierre (superficie cerrada completa) &nbsp;|&nbsp; <span class="dot-a">● AMARILLO:</span> obras / precaución (puntos aprox.) &nbsp;|&nbsp; <span class="dot-b">AZUL:</span> procedimientos (trazo en pista completa, punto en ubicación específica) &nbsp;|&nbsp; <span class="dot-restriction">┄ ROJO TENUE:</span> restricción de rodaje &nbsp;|&nbsp; Clic en cada código NOTAM para texto OACI.</div>
     <div>Expresado en <strong>Hora Local (UTC-5)</strong> · Trazado referencial sobre AIRAC AIP SUP 34/2025</div>
   </div>
 
@@ -2095,7 +2178,7 @@ def build_unified_report():
   </div>
 
   <div class="legend-bar" style="margin-bottom: 10px;">
-    <div><span class="dot-r">■ ROJO:</span> cierre (superficie cerrada completa) &nbsp;|&nbsp; <span class="dot-a">● AMARILLO:</span> obras / precaución (puntos aprox.) &nbsp;|&nbsp; <span class="dot-b">● AZUL:</span> procedimientos (puntos aprox.)</div>
+    <div><span class="dot-r">■ ROJO:</span> cierre (superficie cerrada completa) &nbsp;|&nbsp; <span class="dot-a">● AMARILLO:</span> obras / precaución (puntos aprox.) &nbsp;|&nbsp; <span class="dot-b">AZUL:</span> procedimientos (trazo en pista completa, punto en ubicación específica) &nbsp;|&nbsp; <span class="dot-restriction">┄ ROJO TENUE:</span> restricción de rodaje</div>
     <div>Expresado en <strong>Hora Local (UTC-5)</strong> · Geometría manual referencial sobre AD 2 SPZO 09</div>
   </div>
 
