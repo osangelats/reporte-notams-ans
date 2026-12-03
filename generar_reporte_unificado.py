@@ -1188,13 +1188,15 @@ def card_link(nid, title, body, sched, tone="red", badge=None):
 
 def build_unified_report():
     active, now_utc, last_sync, filtered_expired = fetch_strictly_active_notams()
+    now_local = now_utc.astimezone(LIMA_TZ)
+    today_date = now_local.date()
     active = {
         nid: notam
         for nid, notam in active.items()
         if str(notam.get("facilityDesignator", "")).strip().upper() not in EXCLUDED_REPORT_ICAOS
+        and not re.search(r"\bRAG\s+INSTL\b", extract_item_e(notam.get("icaoMessage", "")), re.IGNORECASE)
+        and not (today_date == date(2026, 12, 3) and nid.strip().upper() == "A3796/26")
     }
-    now_local = now_utc.astimezone(LIMA_TZ)
-    today_date = now_local.date()
     yymmdd = now_local.strftime("%y%m%d")
     fecha_ddmmyy = now_local.strftime("%d/%m/%y")
     meses = [
