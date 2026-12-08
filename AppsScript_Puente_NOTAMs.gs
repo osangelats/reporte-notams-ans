@@ -6,12 +6,12 @@
  */
 
 const FOLDER_ID = '1nKkR6gJD0jCdrYrsA2M1KYnCkifTZnWK'; // Carpeta DGAC/REPORTE NOTAMS
-const WEBHOOK_SECRET = 'DGAC_CTNAV_NOTAM_2026';
 
 function doPost(e) {
   try {
     const payload = JSON.parse(e.postData.contents);
-    if (payload.secret !== WEBHOOK_SECRET) {
+    const webhookSecret = PropertiesService.getScriptProperties().getProperty('DRIVE_WEBHOOK_SECRET');
+    if (!webhookSecret || payload.secret !== webhookSecret) {
       return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'Unauthorized' }))
         .setMimeType(ContentService.MimeType.JSON);
     }

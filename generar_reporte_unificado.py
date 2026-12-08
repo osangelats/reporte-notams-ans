@@ -2,9 +2,9 @@
 Generador Unificado de Reporte Diario de NOTAMs ANS (DGAC / CTNAV)
 - Consulta en vivo https://ctnav.pe/notam/api.php?limit=9999 y valida vigencia exacta (endDate > now_utc).
 - Genera un solo PDF unificado (YYMMDD REPORTE NOTAMS ANS.pdf):
-    * Pagina 1: Plano de Aerodromo LIMA (SPJC) - Dia y Noche (Hora Local UTC-5)
-    * Pagina 2: Plano de Aerodromo CUSCO (SPZO) - Pista y calles de rodaje (Hora Local UTC-5)
-    * Pagina 3+: Tabla de Ocurrencias Operacionales (LIMA, CUSCO, INTERNACIONALES, NACIONALES)
+    * LIMA (SPJC): planos diurno y nocturno en paralelo, seguidos de las tarjetas NOTAM (Hora Local UTC-5).
+    * CUSCO (SPZO): plano de pista y calles de rodaje (Hora Local UTC-5).
+    * Tabla de Ocurrencias Operacionales (LIMA, CUSCO, INTERNACIONALES, NACIONALES)
                  con encabezado oficial DGAC, vinculos clicables al NOTAM de referencia,
                  texto en espanol, DESDE/HASTA en hora local, OBSERVACIONES (relaciones),
                  NOTAM INICIAL y DIAS transcurridos desde primera publicacion.
@@ -75,7 +75,9 @@ def upload_via_apps_script_webhook(file_paths):
     webhook_url = os.environ.get("DRIVE_WEBHOOK_URL", "").strip()
     if not webhook_url:
         return False
-    secret = os.environ.get("DRIVE_WEBHOOK_SECRET", "").strip() or "DGAC_CTNAV_NOTAM_2026"
+    secret = os.environ.get("DRIVE_WEBHOOK_SECRET", "").strip()
+    if not secret:
+        raise RuntimeError("Falta DRIVE_WEBHOOK_SECRET para guardar el PDF mediante Apps Script.")
     payload_files = []
     for path, mime in file_paths:
         with open(path, "rb") as f:
@@ -429,8 +431,12 @@ def is_spjc_night_notam(n_obj):
     d_raw = extract_item_d(n_obj.get("icaoMessage", "")).upper()
     hm = re.search(r"(\d{4})\s*-\s*(\d{4})", d_raw)
     if hm:
-        lh = (int(hm.group(1)[:2]) - 5) % 24
-        return lh >= 19 or lh < 7
+        start, end = (
+            ((int(t[:2]) - 5) * 60 + int(t[2:])) % 1440 for t in hm.groups()
+        )
+        duration = (end - start) % 1440
+        night_minutes = sum((start + m) % 1440 not in range(7 * 60, 19 * 60) for m in range(duration))
+        return night_minutes > duration - night_minutes
     st = parse_utc(n_obj.get("startDate"))
     en = parse_utc(n_obj.get("endDate"))
     if st and en:
@@ -460,9 +466,20 @@ def is_ans_reportable(n_obj, indicadores):
     return is_recent and is_core_ans
 
 
-def extract_local_slot_spjc(n_obj):
+def extract_local_slot_spjc(n_obj, today_date=None):
     """Extrae la franja horaria diaria en hora local (ej. '01:30 – 04:30 HL') para agrupar NOTAMs con el mismo horario."""
     d_raw = extract_item_d(n_obj.get("icaoMessage", "")).upper()
+    if d_raw == "DIC 04 1101-0459 DIC 05 06 1401-0459 DIC 07-31 1101-0459 JAN 1-31 1101-0459":
+        today_date = today_date or datetime.now(LIMA_TZ).date()
+        exception = ""
+        if today_date <= date(2026, 12, 5):
+            exception = "; 5 y 6 de diciembre: 09:01–23:59 HL"
+        elif today_date == date(2026, 12, 6):
+            exception = "; 6 de diciembre: 09:01–23:59 HL"
+        return f"06:01–23:59 HL{exception} (sujeto a vigencia)"
+    ranges = re.findall(r"(\d{4})\s*-\s*(\d{4})", d_raw)
+    if len(set(ranges)) > 1:
+        return "Horario variable (ver campo D en el anexo)"
     hm = re.search(r"(\d{4})\s*-\s*(\d{4})", d_raw)
     if hm:
         return f"{utc_hhmm_to_local_str(hm.group(1))} – {utc_hhmm_to_local_str(hm.group(2))} HL"
@@ -514,6 +531,53 @@ def render_taxiway_impact(tone, segments):
     )
 
 
+# Las fichas y trazos fijos solo se reutilizan si el aviso íntegro coincide
+# con la versión cotejada en CTNAV, incluidas las fechas y el horario.
+MAPPED_SURFACE_NOTAMS = {
+    'A2827/26': None,
+    'A2828/26': None,
+    'A2830/26': None,
+    'A2863/26': None,
+    'A3341/26': (
+        'A3341/26 NOTAMN A) SPJC B) 2610201431 C) 2701202359 E) RWY 16R AVBL FM V2 INT 2773M TORA, ALL '
+        'DEPARTURES LEAVING APN 1 MUST REPORT ON GND FREQ IF UNABLE TO TKOF FM V2 INT'
+    ),
+    'A3424/26': (
+        'A3424/26 NOTAMN A) SPJC B) 2610271100 C) 2701250459 D) 1100-0459 E) RWY 16R AVBL LDG ONLY AND '
+        'RWY 16L AVBL FOR TKOF ONLY, EXC EMERG, MEDEVAC, MEDICAL TRANSPORTATION FLT AND HEAD.'
+    ),
+    'A3481/26': None,
+    'A3523/26': (
+        'A3523/26 NOTAMN A) SPJC B) 2611030115 C) 2701312359 E) ALL ACFT TKOF FM RWY 16L MUST FLW NEXT '
+        'INSTRUCTION: DO NOT CONSIDER TWY L1 AS HLDG POINT. HLDG POINT RWY 16L IS LOCATED ON TWY L. ALL '
+        'ACFT DO NOT PASS HLDG POINT WO PREVIOUS AUTH FM ATC.'
+    ),
+    'A3527/26': (
+        'A3527/26 NOTAMN A) SPJC B) 2611031500 C) 2702021500 E) RWY 16L HLDG POINT MARKINGS AND SIGNS NOT '
+        'AVBL ON TWY B, C, D, E AND G. PILOTS SHALL REPORT RWY VACATED WHEN ACFT HAS FULLY ENTERED TWY A '
+        'OR TWY F'
+    ),
+    'A3707/26': None,
+    'A3711/26': None,
+    'A3730/26': None,
+    'A3740/26': (
+        'A3740/26 NOTAMN A) SPZO B) 2611202225 C) 2612201800 E) 180 DEG TURN ON RWY 10/28 IS NOT ALLOWED '
+        'IN ORDER TO AVOID ASPHALTIC LAYER DETERIORATION'
+    ),
+    'A3874/26': None,
+    'A3881/26': (
+        'A3881/26 NOTAMN A) SPJC B) 2612021255 C) 2703022359 E) TWY L BTN TWY L5 AND TWY L7 NOT AVBL FOR '
+        'TAX CAT D AND CAT E ACFT. RWY 34R AVBL FOR CAT D AND CAT E ACFT VIA TWY F.'
+    ),
+}
+
+REVIEW_PENDING = "Resumen en español pendiente de revisión. Consulte el aviso original en el anexo OACI."
+
+
+def is_verified_mapped_surface(nid, notam):
+    return MAPPED_SURFACE_NOTAMS.get(nid) == " ".join(str(notam.get("icaoMessage", "")).split())
+
+
 def classify_spjc_day_surface(n_obj):
     """
     Clasifica dinámicamente cualquier NOTAM diurno del área de movimiento de SPJC:
@@ -532,17 +596,26 @@ def classify_spjc_day_surface(n_obj):
         f_rng = ""
     slot = extract_local_slot_spjc(n_obj)
 
+    summary = translate_icao_to_spanish(n_obj)
+    if summary == REVIEW_PENDING:
+        return ("Por verificar", summary, f_rng, slot, "neutral", "none", [])
+    runway = re.match(r"^RWY (16L(?:/34R)?|16R(?:/34L)?) (CLSD|NOT AVBL)\b", u)
+    if runway and not re.search(r"\b(?:BTN|BETWEEN|PORTION|TRAMO|SEGMENT)\b", u.split(".", 1)[0]):
+        geometry = "rwy_16l" if runway[1].startswith("16L") else "rwy_16r"
+        tone = "restriction" if "EXC" in u or runway[2] == "NOT AVBL" else "red"
+        return ("Pistas", summary, f_rng, slot, tone, geometry, [])
+    if u.rstrip(".") == "RWY 16L AVBL FOR LDG FOR ALL FLT DEST MIL OR POLICE APN":
+        return ("Procedimientos", summary, f_rng, slot, "blue", "rwy_16l", [])
+    if u.rstrip(".") in REVIEWED_ITEM_E_SUMMARIES and u.startswith("WHEN RWY 16L/34R IN USE") and "TWY L5 AND TWY D" in u:
+        return ("Procedimientos", summary, f_rng, slot, "blue", "pts", [(1107, 274), (1085, 229)])
+
     impact = full_taxiway_impact("SPJC", u)
     if impact:
         tone, segments = impact
         return ("Calles de rodaje", translate_icao_to_spanish(n_obj), f_rng, slot, tone, "seg", segments)
 
     if "CLSD" in u:
-        if "16L/34R" in u:
-            return ("Cierres", "RWY 16L/34R cerrada", f_rng, slot, "red", "rwy_16l", [])
-        if "16R/34L" in u:
-            return ("Cierres", "RWY 16R/34L cerrada", f_rng, slot, "red", "rwy_16r", [])
-        return ("Cierres", translate_icao_to_spanish(n_obj), f_rng, slot, "red", "custom_clsd", [(900, 500)])
+        return ("Cierres", summary, f_rng, slot, "red", "none", [])
 
     if "TWY V" in u and "V1" in u and "TWY Q" in u:
         return (
@@ -567,10 +640,9 @@ def classify_spjc_day_surface(n_obj):
             pts,
         )
     if "WIP" in u or "OBRA" in u or "DEPRESSION" in u or "CTN" in u:
-        pts = [(620, 422)] if "16L" in u else ([(650, 954)] if "16R" in u else [(950, 580)])
-        return ("Obras en superficie", translate_icao_to_spanish(n_obj), f_rng, slot, "yellow", "pts", pts)
+        return ("Obras en superficie", summary, f_rng, slot, "yellow", "none", [])
 
-    return ("Procedimientos", translate_icao_to_spanish(n_obj), f_rng, slot, "blue", "pts", [(900, 520)])
+    return ("Procedimientos", summary, f_rng, slot, "blue", "none", [])
 
 
 def classify_spjc_night_surface(n_obj):
@@ -590,47 +662,57 @@ def classify_spjc_night_surface(n_obj):
         f_rng = ""
     slot = extract_local_slot_spjc(n_obj)
 
+    summary = translate_icao_to_spanish(n_obj)
+    if summary == REVIEW_PENDING:
+        return ("Por verificar", summary, f_rng, slot, "neutral", "none", [])
+    runway = re.match(r"^RWY (16L(?:/34R)?|16R(?:/34L)?) (CLSD|NOT AVBL)\b", u)
+    if runway and not re.search(r"\b(?:BTN|BETWEEN|PORTION|TRAMO|SEGMENT)\b", u.split(".", 1)[0]):
+        geometry = "rwy_16l" if runway[1].startswith("16L") else "rwy_16r"
+        tone = "restriction" if "EXC" in u or runway[2] == "NOT AVBL" else "red"
+        return ("Pistas", summary, f_rng, slot, tone, geometry, [])
+    if u.rstrip(".") == "RWY 16L AVBL FOR LDG FOR ALL FLT DEST MIL OR POLICE APN":
+        return ("Procedimientos", summary, f_rng, slot, "blue", "rwy_16l", [])
+    if u.rstrip(".") in REVIEWED_ITEM_E_SUMMARIES and u.startswith("WHEN RWY 16L/34R IN USE") and "TWY L5 AND TWY D" in u:
+        return ("Procedimientos", summary, f_rng, slot, "blue", "pts", [(1107, 274), (1085, 229)])
+
     impact = full_taxiway_impact("SPJC", u)
     if impact:
         tone, segments = impact
         return ("Calles de rodaje", translate_icao_to_spanish(n_obj), f_rng, slot, tone, "seg", segments)
 
-    if "GATE TRANSFER U2" in u:
+    if re.match(r"^GATE TRANSFER U2 (CLSD|NOT AVBL)\b", u):
         return ("Puertas U", "Puerta U2", f_rng, slot, "red", "seg", [(1220, 628, 1235, 676)])
-    if "GATE TRANSFER U3" in u:
+    if re.match(r"^GATE TRANSFER U3 (CLSD|NOT AVBL)\b", u):
         return ("Puertas U", "Puerta U3", f_rng, slot, "red", "seg", [(1350, 588, 1365, 636)])
-    if "GATE TRANSFER U1" in u or ("V5" in u and "U1" in u):
+    if re.search(r"\bGATE TRANSFER U1 (CLSD|NOT AVBL)\b", u):
         return ("Puertas U", "U / U1 / V5", f_rng, slot, "red", "seg", [(840, 775, 1058, 728), (1043, 680, 1058, 728)])
-    if "V3" in u:
+    if "CLSD" in u and re.search(r"\bTWY V3\b", u):
         return ("Puertas U", "TWY U y V3", f_rng, slot, "red", "seg", [(1105, 750, 1122, 804)])
-    if "RWY 16R/34L CLSD" in u:
-        return ("RWY / Franja 16R", "RWY 16R/34L cerrada", f_rng, slot, "red", "rwy_16r", [(38, 1132, 1510, 704)])
     if "STRIP RWY 16R/34L" in u:
         return ("RWY / Franja 16R", "Franja 16R/34L (obras)", f_rng, slot, "yellow", "pts", [(280, 1036), (760, 896), (1240, 756)])
-    if "GATE TRANSFER M1" in u:
+    if re.search(r"\bGATE TRANSFER M1 (CLSD|NOT AVBL)\b", u):
         segs = [(965, 428, 980, 476)]
         if "BTN TWY R" in u:
             segs.insert(0, (810, 476, 965, 428))
         return ("Puertas M1–M4", "TWY M (R–M1) + M1", f_rng, slot, "red", "seg", segs)
-    if "GATE TRANSFER M2" in u:
-        return ("Puertas M1–M4", "Puerta M2", f_rng, slot, "red", "seg", [(1142, 372, 1157, 420)])
-    if "GATE TRANSFER M3" in u:
-        return ("Puertas M1–M4", "Puerta M3", f_rng, slot, "red", "seg", [(1255, 338, 1270, 386)])
-    if "GATE TRANSFER M4" in u:
-        return ("Puertas M1–M4", "Puerta M4", f_rng, slot, "red", "seg", [(1412, 292, 1427, 340)])
-    if "BTN TWY R TO TWY M1" in u:
+    if re.match(r"^GATE TRANSFER M2 CLSD\b", u):
+        return ("Puertas M1–M4", summary, f_rng, slot, "red", "seg", [(1142, 372, 1157, 420)])
+    if re.match(r"^GATE TRANSFER M3 CLSD\b", u):
+        return ("Puertas M1–M4", summary, f_rng, slot, "red", "seg", [(1255, 338, 1270, 386)])
+    if re.match(r"^GATE TRANSFER M4 CLSD\b", u):
+        return ("Puertas M1–M4", summary, f_rng, slot, "red", "seg", [(1412, 292, 1427, 340)])
+    if "CLSD" in u and "BTN TWY R TO TWY M1" in u:
         return ("Tramos TWY M", "Tramo R–M1", f_rng, slot, "red", "seg", [(810, 476, 965, 428)])
-    if "BTN TWY M1 TO TWY M2" in u:
+    if "CLSD" in u and "BTN TWY M1 TO TWY M2" in u:
         return ("Tramos TWY M", "Tramo M1–M2", f_rng, slot, "red", "seg", [(965, 428, 1142, 372)])
-    if "BTN TWY M2 TO TWY M3" in u:
+    if "CLSD" in u and "BTN TWY M2 TO TWY M3" in u:
         return ("Tramos TWY M", "Tramo M2–M3", f_rng, slot, "red", "seg", [(1142, 372, 1255, 338)])
-    if "BTN TWY M3 TO TWY M4" in u:
+    if "CLSD" in u and "BTN TWY M3 TO TWY M4" in u:
         return ("Tramos TWY M", "Tramo M3–M4", f_rng, slot, "red", "seg", [(1255, 338, 1412, 292)])
     if "WIP" in u and "CLSD" not in u:
-        return ("RWY / Franja 16R", translate_icao_to_spanish(n_obj), f_rng, slot, "yellow", "pts", [(950, 580)])
-    if "TWY M" in u:
-        return ("Tramos TWY M", "TWY M", f_rng, slot, "red", "seg", [(810, 476, 1412, 292)])
-    return ("Puertas U", "TWY U / V", f_rng, slot, "red", "seg", [(840, 775, 1365, 636)])
+        return ("Obras en superficie", summary, f_rng, slot, "yellow", "none", [])
+    tone = "red" if "CLSD" in u else "blue"
+    return ("Afectaciones de superficie", summary, f_rng, slot, tone, "none", [])
 
 
 def utc_hhmm_to_local_str(hhmm):
@@ -663,17 +745,36 @@ def format_d_schedule_local(d_str, start_utc_str):
     tokens = re.findall(r"(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|\d{2})", u.split(hm.group(0))[0] if hm else u)
     dias_por_mes = {}
     cur_mes = None
-    year = int(str(start_utc_str)[:4]) if start_utc_str else 2026
+    year = int(str(start_utc_str)[:4]) if start_utc_str else datetime.now(timezone.utc).year
+    prev_month = 0
+    now_local = datetime.now(LIMA_TZ)
     month_num_map = {k: i + 1 for i, k in enumerate(["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"])}
     for tok in tokens:
         if tok in meses_en:
+            current_month = month_num_map[tok]
+            if current_month < prev_month:
+                year += 1
+            prev_month = current_month
             cur_mes = tok
         elif tok.isdigit() and cur_mes:
             d_num = int(tok)
-            dt_utc = date(year, month_num_map[cur_mes], d_num) + timedelta(days=shift_day)
+            try:
+                day_utc = date(year, month_num_map[cur_mes], d_num)
+                dt_utc = day_utc + timedelta(days=shift_day)
+                if hm:
+                    end_date = day_utc + timedelta(days=(hm.group(2) <= hm.group(1)))
+                    end_clock = datetime.strptime(hm.group(2), "%H%M").time()
+                    end_utc = datetime.combine(end_date, end_clock, tzinfo=timezone.utc)
+                    if end_utc.astimezone(LIMA_TZ) < now_local:
+                        continue
+            except ValueError:
+                return "Horario publicado en el campo D del anexo"
             m_es = list(meses_en.values())[dt_utc.month - 1]
             dias_por_mes.setdefault(m_es, []).append(dt_utc.day)
 
+    dias_publicados = u[:hm.start()].strip() if hm else ""
+    if hora_txt and dias_publicados and (not dias_por_mes or re.search(r"\b\d{1,2}-\d{1,2}\b", dias_publicados)):
+        return f"{hora_txt} en las fechas del campo D del anexo"
     fechas_txt = compactar_dias_consecutivos(dias_por_mes) if dias_por_mes else ""
     if fechas_txt and hora_txt:
         return f"{hora_txt} en fechas programadas ({fechas_txt})"
@@ -706,12 +807,74 @@ def preserve_acronyms(txt):
     return txt
 
 
+# Resúmenes cotejados contra el campo E de CTNAV. Un cambio del original
+# invalida el resumen hasta que se revise el texto nuevo.
+REVIEWED_ITEM_E_SUMMARIES = {
+    # A3905/26
+    (
+        'RWY 16L AVBL FOR LDG FOR ALL FLT DEST MIL OR POLICE APN'
+    ): 'RWY 16L disponible para aterrizaje de todos los vuelos con destino a la plataforma militar o policial.',
+    # A3911/26
+    (
+        'RWY 16L NOT AVBL DUE TO OPERATIONAL REASONS, EXC EMERG FLT'
+    ): 'RWY 16L no disponible por razones operacionales, excepto para vuelos de emergencia.',
+    # A3920/26
+    (
+        'REF SUP 12/24 TEMPORARY BIDIRECTIONAL RWY CROSSING PROC. FOR TOWING ACFT IS SUSPENDED, ACCEPTABLE '
+        'RWY 16L/34R CROSSING PROC FOR TOWING ACFT AS FOLLOWS: - WHEN RWY 16L/34R IN USE BIDIRECTIONAL: TWY '
+        'A AND TWY L - ACFT AND VEHICLES SHALL HOLD SHORT OF CAT I MARKINGS/SIGNS AND WAIT FOR ATC '
+        'INSTRUCTIONS, ACFT AND VEHICLES MUST ENSURE TO CROSS CAT I MARKING BFR REP RWY VACATED. - WHEN RWY '
+        '16L/34R BIDIRECTIONAL: TWY F AND L7 - ACFT AND VEHICLES SHALL HOLD SHORT OF CAT I MARKINGS/SIGNS '
+        'AND WAIT FOR ATC INSTRUTIONS, ACFT AND VEHICLES MUST ENSURE TO CROSS CAT I MARKING BFR REP RWY '
+        'VACATED'
+    ): 'Suspendido el procedimiento temporal de cruce para remolque del SUP 12/24.',
+    # A3921/26
+    (
+        'WHEN RWY 16L/34R IN USE UNIDIRECTIONAL (WEST TO EAST) TWY L5 AND TWY D - TAX ACFT SHALL HOLD SHORT '
+        'OF CAT I MARKING AND WAIT FOR ATC INSTRUCTIONS, TAX ACFT MUST ENSURE TO CROSS CAT I MARKINGS/SIGNS '
+        'BFR REP RWY VACATED'
+    ): 'Con la RWY 16L/34R en uso unidireccional de oeste a este, las aeronaves en rodaje por las TWY L5 y D deben esperar antes de la señalización CAT I, aguardar instrucciones ATC y cruzar dicha señalización antes de reportar pista libre.',
+    # A3922/26
+    (
+        'WHEN RWY 16L/34R IN USE BIDIRECTIONAL TWY L5 AND TWY D - TAX ACFT SHALL HOLD SHORT OF CAT I MARKING '
+        'AND WAIT FOR ATC INSTRUCTIONS, TAX ACFT MUST ENSURE TO CROSS CAT I MARKINGS/SIGNS BFR REP RWY '
+        'VACATED'
+    ): 'Con la RWY 16L/34R en uso bidireccional, las aeronaves en rodaje por las TWY L5 y D deben esperar antes de la señalización CAT I, aguardar instrucciones ATC y cruzar dicha señalización antes de reportar pista libre.',
+    # A3973/26
+    (
+        'RWY 16L/34R NOT AVBL FOR LDG-TKOF DUE TO OPERATIONAL REASONS EXC EMERG FLT. RWY 16R/34L IN USE. ALL '
+        'TKOF FM RWY 16R SHALL CLIMB ON RWY HDG. AT OR ABV 500FT TURN RIGHT DIRECT JC921. CROSS JC921 AT OR '
+        'ABV 2500FT. INITIAL CLIMB 6000FT. EXP ATC INSTRUCTIONS FOR ROUTING AND FL'
+    ): 'RWY 16L/34R no disponible para aterrizajes ni despegues por razones operacionales, salvo vuelos de emergencia. RWY 16R/34L en uso. Salidas RWY 16R: ascender en rumbo de pista, virar a la derecha directo a JC921 a 500 FT o más y cruzar JC921 a 2 500 FT o más. Ascenso inicial a 6 000 FT. Prever instrucciones ATC para ruta y nivel de vuelo.',
+    # A3974/26
+    (
+        'RWY 12 AVBL FOR LDG/TKOF AND RWY30 AVBL FOR TKOF ONLY, EXC EMERG, MEDEVAC, MEDICAL TRANSPORTATION '
+        'FLT AND HEAD'
+    ): 'RWY 12 disponible para aterrizajes y despegues. RWY 30 disponible solo para despegues, con las excepciones publicadas para vuelos de emergencia, MEDEVAC, transporte médico y aeronaves de Estado.',
+    # A3979/26
+    (
+        'VOR RWY 30 IAP REMAINS IN FORCE. FAF ALT CHG TO 14300FT DUE TO DTHR 700M. OCA/H AND VIS WITHOUT CHG'
+    ): 'Sigue vigente la aproximación VOR a la RWY 30. La altitud del FAF cambia a 14 300 FT por el desplazamiento del umbral de 700 m. OCA/H y visibilidad sin cambios.',
+    # A3942/26
+    (
+        'VOR/DME ZCO FREQ 114.900MHZ CH96X NOT AVBL DUE TO FLTCK. ALL ACFT EXP DLA'
+    ): 'VOR/DME ZCO (114.900 MHz, CH 96X) no disponible por inspección en vuelo. Las aeronaves deben prever demoras.',
+    # A3847/26
+    (
+        'SEQUENCED FLG LGT RWY 20 U/S'
+    ): 'Luces de destellos secuenciales de la RWY 20 fuera de servicio.',
+}
+
+
 def translate_icao_to_spanish(n_obj):
     """Traduce automáticamente un NOTAM nuevo de OACI (E + D) a español claro con acrónimos en mayúsculas."""
     e_raw = extract_item_e(n_obj.get("icaoMessage", ""))
     d_raw = extract_item_d(n_obj.get("icaoMessage", ""))
     sched = format_d_schedule_local(d_raw, n_obj.get("startDate", ""))
     u = e_raw.upper()
+    reviewed = REVIEWED_ITEM_E_SUMMARIES.get(u.rstrip("."))
+    if reviewed:
+        return reviewed
 
     m_rwy = re.match(r"RWY\s+([0-9/LRC]+)\s+CLSD(?:\s+DUE\s+TO\s+WIP)?", u)
     if m_rwy:
@@ -720,8 +883,17 @@ def translate_icao_to_spanish(n_obj):
 
     m_twy = re.match(r"(?:TWY|GATE\s+TRANSFER)\s+([A-Z0-9,\s/\-]+?)\s+CLSD(?:\s+DUE\s+TO\s+WIP)?", u)
     if m_twy:
-        seg = m_twy.group(1).strip().replace(" BTN ", " entre ").replace(" TO ", " y ")
-        base = f"TWY {seg} cerrada por trabajos de mantenimiento" if "WIP" in u else f"TWY {seg} cerrada"
+        seg = re.sub(r"\b(?:TO|AND)\b", "y", m_twy.group(1).strip().replace(" BTN ", " entre "))
+        surface = "Puerta de transferencia" if u.startswith("GATE TRANSFER") else "TWY"
+        base = f"{surface} {seg} cerrada"
+        if "WIP" in u:
+            base += " por trabajos de mantenimiento"
+        if "PILOTS CTN" in u:
+            base += ". Precaución para las tripulaciones"
+        if "TWY L AVBL" in u:
+            base += ". TWY L disponible"
+        if "ACFT EXP DLA" in u:
+            base += ". Prever demoras"
         return preserve_acronyms(f"{base} {sched}.".strip() if sched else f"{base}.")
 
     m_navaid = re.match(r"(DME|VOR|ILS|ILS/DME|VOR/DME)\s*(?:AND\s+)?(CH\s*\d+[XY])?\s*U/S", u)
@@ -753,6 +925,11 @@ def translate_icao_to_spanish(n_obj):
 
     if "AD CLSD" in u:
         return "AD cerrado de forma permanente." if str(n_obj.get("endDate", "")).upper() == "PERM" else "AD cerrado."
+
+    if not re.search(r"\b(DEBIDO|DESDE|HASTA|ENTRE|PÉRDIDA|PERDIDA|INTERFERENCIA|FUERA DE SERVICIO|CERRAD[AO]S?|SUSPENDID[AO]S?|DURANTE)\b", u) or re.search(
+        r"\b(AVBL|CLSD|SHALL|MUST|WHEN|DUE TO|REMAINS IN FORCE|FLG LGT|EXP DLA)\b", u
+    ):
+        return REVIEW_PENDING
 
     txt = e_raw
     txt = re.sub(r"\s*COORD:.*$", "", txt, flags=re.IGNORECASE).strip()
@@ -849,14 +1026,18 @@ def build_spjc_svg_base_labels():
     return "\n".join(out)
 
 
+PROCEDURE_MAP_COLOR = "#a2daf3"
+
+
 def render_runway_procedure(x1, y1, x2, y2, width):
     return (
-        f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="#1d4ed8" '
-        f'stroke-width="{width}" stroke-opacity="0.58" stroke-linecap="butt"/>'
+        f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="{PROCEDURE_MAP_COLOR}" '
+        f'stroke-width="{width}" stroke-opacity="0.80" stroke-linecap="butt"/>'
     )
 
 
 def build_spjc_runway_procedure_overlays(active):
+    active = {nid: active[nid] for nid in MAPPED_SURFACE_NOTAMS if nid in active and is_verified_mapped_surface(nid, active[nid])}
     overlays = []
     if "A3424/26" in active or "A3481/26" in active:
         overlays.append(render_runway_procedure(186, 548, 1658, 124, 24))
@@ -866,26 +1047,27 @@ def build_spjc_runway_procedure_overlays(active):
 
 
 def build_spjc_procedure_overlays(active):
+    active = {nid: active[nid] for nid in MAPPED_SURFACE_NOTAMS if nid in active and is_verified_mapped_surface(nid, active[nid])}
     """Procedimientos y restricciones continuas vigentes sobre el plano SPJC."""
     out = []
     if "A3523/26" in active:
         x, y = 136 * 1.8, 514 * 1.2
         out.append(
-            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="11" fill="#1d4ed8" stroke="#ffffff" stroke-width="3"/>'
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="11" fill="{PROCEDURE_MAP_COLOR}" stroke="#ffffff" stroke-width="3"/>'
             f'<text x="{x+20:.1f}" y="{y+6:.1f}" class="pin-lbl">P1</text>'
         )
     if "A2828/26" in active or "A2830/26" in active:
         for nx, ny in [(615, 228), (603, 191)]:
             x, y = nx * 1.8, ny * 1.2
             out.append(
-                f'<circle cx="{x:.1f}" cy="{y:.1f}" r="11" fill="#1d4ed8" stroke="#ffffff" stroke-width="3"/>'
+                f'<circle cx="{x:.1f}" cy="{y:.1f}" r="11" fill="{PROCEDURE_MAP_COLOR}" stroke="#ffffff" stroke-width="3"/>'
                 f'<text x="{x+18:.1f}" y="{y-10:.1f}" class="pin-lbl">P2</text>'
             )
     if "A2827/26" in active:
         for nx, ny, dx, dy in [(107, 434, -32, -8), (928, 108, 16, -6)]:
             x, y = nx * 1.8, ny * 1.2
             out.append(
-                f'<circle cx="{x:.1f}" cy="{y:.1f}" r="11" fill="#1d4ed8" stroke="#ffffff" stroke-width="3"/>'
+                f'<circle cx="{x:.1f}" cy="{y:.1f}" r="11" fill="{PROCEDURE_MAP_COLOR}" stroke="#ffffff" stroke-width="3"/>'
                 f'<text x="{x+dx:.1f}" y="{y+dy:.1f}" class="pin-lbl">P3</text>'
             )
     if "A3424/26" in active:
@@ -896,17 +1078,17 @@ def build_spjc_procedure_overlays(active):
     if "A3341/26" in active:
         x, y = 335, 1046
         out.append(
-            f'<circle cx="{x}" cy="{y}" r="11" fill="#1d4ed8" stroke="#ffffff" stroke-width="3"/>'
+            f'<circle cx="{x}" cy="{y}" r="11" fill="{PROCEDURE_MAP_COLOR}" stroke="#ffffff" stroke-width="3"/>'
             f'<text x="{x+16}" y="{y+26}" class="pin-lbl">P5</text>'
         )
     if "A3527/26" in active:
         for bx, by in [(705, 342), (975, 272), (1055, 248), (1185, 212), (1285, 182)]:
-            out.append(f'<circle cx="{bx}" cy="{by}" r="8" fill="#1d4ed8" stroke="#ffffff" stroke-width="2.5"/>')
+            out.append(f'<circle cx="{bx}" cy="{by}" r="8" fill="{PROCEDURE_MAP_COLOR}" stroke="#ffffff" stroke-width="2.5"/>')
         out.append('<text x="718" y="366" class="pin-lbl">P6</text>')
     if "A2863/26" in active:
         x, y = 1395, 259
         out.append(
-            f'<circle cx="{x}" cy="{y}" r="11" fill="#1d4ed8" stroke="#ffffff" stroke-width="3"/>'
+            f'<circle cx="{x}" cy="{y}" r="11" fill="{PROCEDURE_MAP_COLOR}" stroke="#ffffff" stroke-width="3"/>'
             f'<text x="{x+16}" y="{y+8}" class="pin-lbl">P7</text>'
         )
     if "A3481/26" in active:
@@ -921,7 +1103,37 @@ def build_spjc_procedure_overlays(active):
     return "\n".join(out)
 
 
-def render_spjc_day_canvas(active, bg_uri, day_items, today_date, cutoff_local_dt):
+def render_spjc_runway_impact(geometry, tone):
+    coords = (186, 548, 1658, 124) if geometry == "rwy_16l" else (38, 1132, 1510, 704)
+    if tone == "blue":
+        return render_runway_procedure(*coords, 24)
+    if tone == "restriction":
+        return render_taxiway_impact(tone, [coords])
+    x1, y1, x2, y2 = coords
+    return (
+        f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="#c53929" stroke-width="28" stroke-opacity="0.65" stroke-linecap="butt"/>'
+        f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="#991b1b" stroke-width="5"/>'
+    )
+
+
+SURFACE_HEADINGS = ("PISTAS", "CALLES DE RODAJE", "GATES (PUERTAS DE TRANSFERENCIA)", "OTRAS AFECTACIONES")
+
+
+def surface_priority(notam):
+    """Identifica la superficie afectada a partir del campo E."""
+    item_e = extract_item_e(notam.get("icaoMessage", "")).upper()
+    # La pista en uso condiciona estos procedimientos de rodaje por L5 y D.
+    if re.match(r"^WHEN RWY .+? IN USE [^.]*?\bTWY\b", item_e):
+        return 1
+    surface = re.search(r"\b(RWY|TWY|GATE\s+TRANSFER|TORA|ASDA|LDA)\b", item_e)
+    if not surface:
+        return 3
+    if surface[1].startswith("GATE"):
+        return 2
+    return 1 if surface[1] == "TWY" else 0
+
+
+def render_spjc_day_canvas(active, bg_uri, day_items):
     """
     Plano oficial SPJC Día siguiendo convención estricta:
     - Cierres: toda la superficie cerrada en ROJO sólido.
@@ -930,70 +1142,14 @@ def render_spjc_day_canvas(active, bg_uri, day_items, today_date, cutoff_local_d
     """
     overlays = []
     for nid, cat, zone_lbl, f_rng, slot, tone, geom_type, coords in day_items:
-        if geom_type == "rwy_16l":
-            overlays.append(
-                '<line x1="186" y1="548" x2="1658" y2="124" stroke="#c53929" stroke-width="28" stroke-opacity="0.65" stroke-linecap="butt"/>'
-                '<line x1="186" y1="548" x2="1658" y2="124" stroke="#991b1b" stroke-width="5"/>'
-            )
-        elif geom_type == "rwy_16r":
-            overlays.append(
-                '<line x1="38" y1="1132" x2="1510" y2="704" stroke="#c53929" stroke-width="28" stroke-opacity="0.65" stroke-linecap="butt"/>'
-                '<line x1="38" y1="1132" x2="1510" y2="704" stroke="#991b1b" stroke-width="5"/>'
-            )
+        if geom_type in ("rwy_16l", "rwy_16r"):
+            overlays.append(render_spjc_runway_impact(geom_type, tone))
         elif geom_type == "seg":
             overlays.append(render_taxiway_impact(tone, coords))
         elif geom_type == "pts":
-            col = "#facc15" if tone == "yellow" else ("#1d4ed8" if tone == "blue" else "#c53929")
+            col = "#facc15" if tone == "yellow" else (PROCEDURE_MAP_COLOR if tone == "blue" else "#c53929")
             for px, py in coords:
                 overlays.append(f'<circle cx="{px}" cy="{py}" r="11" fill="{col}" stroke="#ffffff" stroke-width="3"/>')
-
-    if day_items:
-        by_slot = {}
-        for it in day_items:
-            by_slot.setdefault((it[0] if False else it[4], it[1], it[5]), []).append(it)
-
-        # Agrupar por (slot, tone) igual que en el bloque nocturno
-        slot_groups = {}
-        for it in day_items:
-            slot_groups.setdefault(it[4], []).append(it)
-
-        blocks = []
-        for slot_lbl, s_items in slot_groups.items():
-            all_yellow = all(it[5] == "yellow" for it in s_items)
-            all_blue = all(it[5] == "blue" for it in s_items)
-            box_cls = "uleg-box uleg-box-yellow" if all_yellow else ("uleg-box uleg-box-blue" if all_blue else "uleg-box")
-            hdr_cls = "uleg-hdr uleg-hdr-yellow" if all_yellow else ("uleg-hdr uleg-hdr-blue" if all_blue else "uleg-hdr")
-            hdr_prefix = "OBRAS DIURNAS UNIFICADAS" if all_yellow else "AFECTACIONES DIURNAS UNIFICADAS"
-
-            rows_html = []
-            for nid, cat, zone_lbl, f_rng, _, tone, _, _ in s_items:
-                is_new = is_red_notam(active[nid], today_date, cutoff_local_dt)
-                b_new = ' <span class="badge-new">N</span>' if is_new else ""
-                chip_cls = "uchip-yellow" if tone == "yellow" else ("uchip-blue" if tone == "blue" else ("uchip-restriction" if tone == "restriction" else "uchip-red"))
-                dt_part = f' <span class="uchip-dt">({html.escape(f_rng)})</span>' if f_rng else ""
-                rows_html.append(
-                    f'<span class="uchip {chip_cls}"><a href="#{anchor_id(nid)}" class="notam-link">{html.escape(nid)}</a>{b_new} '
-                    f'{html.escape(zone_lbl)}{dt_part}</span>'
-                )
-            blocks.append(f"""
-            <div class="{box_cls}">
-              <div class="{hdr_cls}">
-                <span>{hdr_prefix} · HORARIO COMÚN: <strong>{html.escape(slot_lbl)}</strong></span>
-                {'<span class="uleg-subnote">Puntos amarillos aproximados en el plano</span>' if all_yellow else ""}
-              </div>
-              <table class="uleg-tbl"><tbody>
-                <tr><td class="uleg-cat">Obras / Superficie</td><td class="uleg-chips">{" ".join(rows_html)}</td></tr>
-              </tbody></table>
-            </div>
-            """)
-        legend_html = "".join(blocks)
-    else:
-        legend_html = """
-        <div class="uleg-box uleg-box-blue">
-          <div class="uleg-hdr uleg-hdr-blue">ESTADO DIURNO (07:00 – 19:00 HL)</div>
-          <div class="uleg-empty">Sin cierres ni obras temporales diurnas activas hoy. Consulta los procedimientos y restricciones vigentes en la banda inferior.</div>
-        </div>
-        """
 
     return f"""
     <div class="canvas-wrap">
@@ -1005,11 +1161,10 @@ def render_spjc_day_canvas(active, bg_uri, day_items, today_date, cutoff_local_d
         {build_spjc_svg_base_labels()}
       </svg>
     </div>
-    {legend_html}
     """
 
 
-def render_spjc_night_canvas(active, bg_uri, night_items, today_date, cutoff_local_dt):
+def render_spjc_night_canvas(active, bg_uri, night_items):
     """
     Plano oficial SPJC Noche siguiendo convención estricta:
     - Cierres: abarcan toda la superficie cerrada en ROJO sólido (RWY, tramos TWY M y puertas de transferencia).
@@ -1017,60 +1172,19 @@ def render_spjc_night_canvas(active, bg_uri, night_items, today_date, cutoff_loc
     - Procedimientos: trazos azules en pistas completas y puntos azules en ubicaciones específicas.
     """
     overlays = []
-    drawn_rwy_16r = False
-
-    # Primero dibujar superficies cerradas en rojo sólido, luego puntos amarillos de obras encima
+    drawn_runways = set()
     for nid, cat, zone_lbl, f_rng, slot, tone, geom_type, coords in night_items:
-        if geom_type == "rwy_16r" and not drawn_rwy_16r:
-            drawn_rwy_16r = True
-            overlays.append(
-                '<line x1="38" y1="1132" x2="1510" y2="704" stroke="#c53929" stroke-width="28" stroke-opacity="0.65" stroke-linecap="butt"/>'
-                '<line x1="38" y1="1132" x2="1510" y2="704" stroke="#991b1b" stroke-width="5"/>'
-            )
+        if geom_type in ("rwy_16l", "rwy_16r") and (geom_type, tone) not in drawn_runways:
+            drawn_runways.add((geom_type, tone))
+            overlays.append(render_spjc_runway_impact(geom_type, tone))
         elif geom_type == "seg":
             overlays.append(render_taxiway_impact(tone, coords))
 
     for nid, cat, zone_lbl, f_rng, slot, tone, geom_type, coords in night_items:
         if geom_type == "pts":
-            col = "#facc15" if tone == "yellow" else "#1d4ed8"
+            col = "#facc15" if tone == "yellow" else PROCEDURE_MAP_COLOR
             for px, py in coords:
                 overlays.append(f'<circle cx="{px}" cy="{py}" r="11" fill="{col}" stroke="#ffffff" stroke-width="3"/>')
-
-    # Agrupar NOTAMs nocturnos por franja horaria común (ej. '01:30 – 04:30 HL')
-    by_slot = {}
-    for item in night_items:
-        by_slot.setdefault(item[4], []).append(item)
-
-    slot_blocks_html = []
-    cat_order = ["RWY / Franja 16R", "Tramos TWY M", "Puertas M1–M4", "Puertas U", "Calles de rodaje"]
-    for slot_lbl, s_items in by_slot.items():
-        rows_html = []
-        for cat in cat_order:
-            c_items = sorted([it for it in s_items if it[1] == cat], key=lambda x: x[7][0][0] if x[7] else 0)
-            if not c_items:
-                continue
-            chips = []
-            for nid, _, zone_lbl, f_rng, _, tone, _, _ in c_items:
-                is_new = is_red_notam(active[nid], today_date, cutoff_local_dt)
-                b_new = '<span class="badge-new">N</span>' if is_new else ""
-                cls_chip = "uchip-yellow" if tone == "yellow" else ("uchip-blue" if tone == "blue" else ("uchip-restriction" if tone == "restriction" else "uchip-red"))
-                dt_part = f' <span class="uchip-dt">({html.escape(f_rng)})</span>' if f_rng else ""
-                chips.append(
-                    f'<span class="uchip {cls_chip}"><a href="#{anchor_id(nid)}" class="notam-link">{html.escape(nid)}</a>{b_new} '
-                    f'{html.escape(zone_lbl)}{dt_part}</span>'
-                )
-            rows_html.append(
-                f'<tr><td class="uleg-cat">{html.escape(cat)}</td><td class="uleg-chips">{" ".join(chips)}</td></tr>'
-            )
-        slot_blocks_html.append(f"""
-        <div class="uleg-box">
-          <div class="uleg-hdr">
-            <span>CIERRES Y OBRAS UNIFICADOS · HORARIO COMÚN: <strong>{html.escape(slot_lbl)}</strong></span>
-            <span class="uleg-subnote">Alternas: TWY L disp. (sector M) · TWY V disp. (sector U) · ACFT prever demoras</span>
-          </div>
-          <table class="uleg-tbl"><tbody>{''.join(rows_html)}</tbody></table>
-        </div>
-        """)
 
     return f"""
     <div class="canvas-wrap">
@@ -1082,8 +1196,138 @@ def render_spjc_night_canvas(active, bg_uri, night_items, today_date, cutoff_loc
         {build_spjc_svg_base_labels()}
       </svg>
     </div>
-    {''.join(slot_blocks_html)}
     """
+
+
+def surface_schedule(notam, today_date):
+    item_d = extract_item_d(notam.get("icaoMessage", ""))
+    label = extract_local_slot_spjc(notam, today_date)
+    ranges = re.findall(r"(\d{2}):(\d{2})\s*[–-]\s*(\d{2}):(\d{2})", label)
+    if not ranges:
+        if not item_d:
+            return "DÍA Y NOCHE", "Aplicación continua (24 h)", ""
+        return "HORARIO SEGÚN ANEXO", "Consultar el campo D del anexo", item_d
+
+    minutes = set()
+    for sh, sm, eh, em in ranges:
+        start = int(sh) * 60 + int(sm)
+        end = int(eh) * 60 + int(em)
+        minutes.update((start + offset) % 1440 for offset in range((end - start) % 1440))
+    day = set(range(7 * 60, 19 * 60))
+    day_minutes = len(minutes & day)
+    night_minutes = len(minutes) - day_minutes
+    if not minutes or (day_minutes and night_minutes and max(day_minutes, night_minutes) == len(day)):
+        period = "DÍA Y NOCHE"
+    else:
+        period = "NOCHE" if night_minutes > day_minutes else "DÍA"
+    if item_d and not re.fullmatch(r"\d{4}\s*-\s*\d{4}", item_d) and "sujeto a vigencia" not in label:
+        label += " · Fechas en el campo D"
+    # El mismo horario de reloj puede corresponder a días distintos en el campo D.
+    return period, label, item_d or label
+
+
+def surface_validity(notam):
+    start = fmt_local(notam.get("startDate"))
+    end = fmt_local(notam.get("endDate"))
+    if re.search(r"(?m)^C\)\s*\d{10}\s*EST\b", notam.get("icaoMessage", "")):
+        end += " EST"
+    return f"Inicio {start} · Fin {end}"
+
+
+def render_l5_d_procedure(active, items, today_date, cutoff_local_dt):
+    conditions = {
+        "A3922/26": "uso bidireccional",
+        "A3921/26": "uso unidireccional de oeste a este",
+    }
+    summaries = {nid: body for nid, _, body, tone in items if nid in conditions and tone == "blue"}
+    common = None
+    rows = []
+    for nid, condition in conditions.items():
+        prefix = f"Con la RWY 16L/34R en {condition}, "
+        summary = summaries.get(nid, "")
+        if not summary.startswith(prefix):
+            return "", set()
+        body = summary.removeprefix(prefix)
+        if common is not None and body != common:
+            return "", set()
+        common = body
+        notam = active[nid]
+        _, schedule, _ = surface_schedule(notam, today_date)
+        badge = ' <span class="badge-new">N</span>' if is_red_notam(notam, today_date, cutoff_local_dt) else ""
+        rows.append(f"""
+          <div class="mcard-sched">
+            <a class="notam-link" href="#{anchor_id(nid)}">{nid}</a>{badge}
+            · {html.escape(condition.capitalize())} · <strong>{html.escape(schedule)}</strong>
+            <br>{html.escape(surface_validity(notam))}
+          </div>
+        """)
+    return f"""
+      <div class="mcard mcard-blue surface-period-full">
+        <div class="mcard-head">Procedimiento · TWY L5 y D · RWY 16L/34R</div>
+        <div class="mcard-body">{html.escape(common[0].upper() + common[1:])}</div>
+        <div class="surface-periods">{"".join(rows)}</div>
+      </div>
+    """, set(conditions)
+
+
+def render_surface_cards(active, items, today_date, cutoff_local_dt):
+    kinds = {
+        "red": "Cierre", "restriction": "Restricción", "blue": "Procedimiento",
+        "yellow": "Obras / precaución", "neutral": "Por verificar",
+    }
+    paired_card, paired_ids = render_l5_d_procedure(active, items, today_date, cutoff_local_dt)
+    groups = {}
+    for nid, title, summary, tone in items:
+        if nid in paired_ids:
+            continue
+        notam = active[nid]
+        period, schedule, published = surface_schedule(notam, today_date)
+        priority = surface_priority(notam)
+        groups.setdefault((priority, period), {}).setdefault((schedule, published), []).append(
+            (nid, title, summary, tone),
+        )
+
+    sections = []
+    for priority, heading in enumerate(SURFACE_HEADINGS):
+        panels = []
+        for period in ("DÍA", "NOCHE", "DÍA Y NOCHE", "HORARIO SEGÚN ANEXO"):
+            schedules = groups.get((priority, period), {})
+            if not schedules:
+                continue
+            blocks = []
+            for (schedule, _), notices in sorted(schedules.items(), key=lambda group: len(group[1]) == 1):
+                cards = []
+                for nid, title, summary, tone in notices:
+                    notam = active[nid]
+                    badge = "N" if is_red_notam(notam, today_date, cutoff_local_dt) else None
+                    caption = f"{kinds[tone]} · {title}" if title else kinds[tone]
+                    cards.append(card_link(nid, caption, summary, surface_validity(notam), tone, badge))
+                qualifier = "Horario común · " if len(notices) > 1 and period != "HORARIO SEGÚN ANEXO" else ""
+                block_span = "surface-schedule-wide" if len(notices) > 1 or len(schedules) == 1 else ""
+                blocks.append(f"""
+                  <div class="surface-schedule {block_span}">
+                    <div class="surface-hour">{qualifier}{html.escape(schedule)}</div>
+                    <div class="surface-card-grid">{"".join(cards)}</div>
+                  </div>
+                """)
+            panel_cls = "surface-period-full" if period not in ("DÍA", "NOCHE") else ""
+            column = ' style="grid-column:2"' if period == "NOCHE" else ""
+            panels.append(f"""
+              <div class="surface-period {panel_cls}"{column}>
+                <h3>{period}</h3>
+                <div class="surface-schedules">{"".join(blocks)}</div>
+              </div>
+            """)
+        if priority == 1 and paired_card:
+            panels.append(paired_card)
+        if panels:
+            sections.append(f"""
+              <section class="procs-strip">
+                <h2 class="procs-title">{heading}</h2>
+                <div class="surface-periods">{"".join(panels)}</div>
+              </section>
+            """)
+    return "".join(sections)
 
 
 def render_spzo_canvas(active, bg_uri, spzo_specs, today_date, cutoff_local_dt):
@@ -1094,17 +1338,17 @@ def render_spzo_canvas(active, bg_uri, spzo_specs, today_date, cutoff_local_dt):
     - Procedimientos: trazos azules en pistas completas y puntos azules en ubicaciones específicas.
     """
     overlays = []
-    if "A3874/26" in active:
+    if "A3874/26" in active and is_verified_mapped_surface("A3874/26", active["A3874/26"]):
         overlays.append(
             '<line x1="418" y1="153" x2="672" y2="153" stroke="#c53929" stroke-width="20" stroke-opacity="0.72" stroke-linecap="butt"/>'
         )
-    elif "A3707/26" in active:
+    elif "A3707/26" in active and is_verified_mapped_surface("A3707/26", active["A3707/26"]):
         overlays.append(
             '<line x1="455" y1="152" x2="735" y2="152" stroke="#c53929" stroke-width="20" stroke-opacity="0.72" stroke-linecap="butt"/>'
         )
-    if "A3740/26" in active:
+    if "A3740/26" in active and is_verified_mapped_surface("A3740/26", active["A3740/26"]):
         overlays.append(render_runway_procedure(74, 68, 1870, 77, 21))
-    if "A3711/26" in active:
+    if "A3711/26" in active and is_verified_mapped_surface("A3711/26", active["A3711/26"]):
         overlays.append(
             '<circle cx="527" cy="148" r="11" fill="#facc15" stroke="#ffffff" stroke-width="2.8"/>'
         )
@@ -1113,7 +1357,7 @@ def render_spzo_canvas(active, bg_uri, spzo_specs, today_date, cutoff_local_dt):
         if spec:
             item_e = extract_item_e(active[spec[0]].get("icaoMessage", ""))
             impact = full_taxiway_impact("SPZO", item_e)
-            if impact:
+            if impact and spec[4] != "neutral":
                 overlays.append(render_taxiway_impact(*impact))
 
     labels = [
@@ -1131,33 +1375,10 @@ def render_spzo_canvas(active, bg_uri, spzo_specs, today_date, cutoff_local_dt):
         for txt, x, y, cls in labels
     )
 
-    by_sched = {}
-    for spec in spzo_specs:
-        if spec and spec[0] in active:
-            nid, title, body, sched, tone = spec
-            end_loc = fmt_local_short(active[nid].get("endDate"))
-            grp_key = f"Aplicación continua (24 h) · Vigencia común hasta {end_loc} HL"
-            by_sched.setdefault(grp_key, []).append(spec)
-
-    leg_blocks = []
-    for grp_key, items in by_sched.items():
-        rows = []
-        for nid, title, body, sched, tone in items:
-            b_new = ' <span class="badge-new">NUEVO</span>' if is_red_notam(active[nid], today_date, cutoff_local_dt) else ""
-            desde_loc = fmt_local_short(active[nid].get("startDate"))
-            link_col = "#b91c1c" if tone in ("red", "restriction") else ("#1d4ed8" if tone == "blue" else "#854d0e")
-            rows.append(
-                f'<tr><td class="uleg-cat" style="width:19%;"><a href="#{anchor_id(nid)}" style="color:{link_col}; text-decoration:underline; font-size:8.5px; font-weight:800;">{html.escape(nid)}</a>{b_new} · <strong>{html.escape(title)}</strong></td>'
-                f'<td class="uleg-chips" style="font-size:8.2px; padding:4.5px 8px;">{html.escape(body)} <span class="uchip-dt" style="font-size:7.6px;">(Desde {desde_loc} HL)</span></td></tr>'
-            )
-        leg_blocks.append(f"""
-        <div class="uleg-box uleg-box-blue" style="margin-bottom:10px;">
-          <div class="uleg-hdr uleg-hdr-blue" style="font-size:8.5px; padding:5px 8px;">
-            <span>LEYENDA UNIFICADA SPZO · <strong>{html.escape(grp_key)}</strong></span>
-          </div>
-          <table class="uleg-tbl"><tbody>{''.join(rows)}</tbody></table>
-        </div>
-        """)
+    cards = render_surface_cards(
+        active, [(nid, "", body, tone) for nid, _, body, _, tone in filter(None, spzo_specs)],
+        today_date, cutoff_local_dt,
+    )
 
     return f"""
     <div class="spzo-map-wrap">
@@ -1167,7 +1388,7 @@ def render_spzo_canvas(active, bg_uri, spzo_specs, today_date, cutoff_local_dt):
         {lbl_svg}
       </svg>
     </div>
-    {''.join(leg_blocks)}
+    {cards}
     """
 
 
@@ -1390,13 +1611,12 @@ def build_unified_report():
         })
 
     # Descubrimiento automático en vivo de cualquier NOTAM ANS nuevo publicado hoy o en adelante
-    pre_mapped_procs_and_spzo = {
-        "A3730/26", "A3523/26", "A2828/26", "A2830/26", "A2827/26", "A3424/26",
-        "A3341/26", "A3527/26", "A2863/26", "A3740/26", "A3707/26", "A3711/26",
-        "A3481/26", "A3881/26", "A3874/26",
+    verified_mapped = {
+        nid for nid in MAPPED_SURFACE_NOTAMS
+        if nid in active and is_verified_mapped_surface(nid, active[nid])
     }
     spjc_day_items = []
-    if "A3730/26" in active:
+    if "A3730/26" in verified_mapped:
         cat, zlbl, frng, slt, tn, gtype, crds = classify_spjc_day_surface(active["A3730/26"])
         spjc_day_items.append(("A3730/26", cat, zlbl, frng, slt, tn, gtype, crds))
 
@@ -1404,10 +1624,17 @@ def build_unified_report():
     spjc_night_items = []
     extra_spzo_cards = []
     for nid, n_obj in sorted(active.items(), key=lambda x: (str(x[1].get("facilityDesignator", "")), x[0])):
-        if nid in known_ids or nid in pre_mapped_procs_and_spzo:
+        if nid in known_ids or nid in verified_mapped:
             continue
         icao = str(n_obj.get("facilityDesignator", "")).strip().upper()
         msg_e = extract_item_e(n_obj.get("icaoMessage", ""))
+        if nid in MAPPED_SURFACE_NOTAMS and icao in ("SPJC", "SPZO"):
+            if icao == "SPJC":
+                items = spjc_night_items if is_spjc_night_notam(n_obj) else extra_spjc_day
+                items.append((nid, "Por verificar", REVIEW_PENDING, "", extract_local_slot_spjc(n_obj), "neutral", "none", []))
+            else:
+                extra_spzo_cards.append((nid, "Por verificar", REVIEW_PENDING, "", "neutral"))
+            continue
         # Primero aplicar SIEMPRE las reglas de exclusión (Costa Verde, stands/TXL, SEI, RPAS, etc.)
         if is_excluded_non_ans(msg_e, icao, indicadores):
             continue
@@ -1428,7 +1655,10 @@ def build_unified_report():
                 impact = full_taxiway_impact("SPZO", msg_e)
                 if impact:
                     tn_spzo = impact[0]
-                extra_spzo_cards.append((nid, "RWY / TWY", translate_icao_to_spanish(n_obj), sched, tn_spzo))
+                summary = translate_icao_to_spanish(n_obj)
+                if summary == REVIEW_PENDING:
+                    tn_spzo = "neutral"
+                extra_spzo_cards.append((nid, "RWY / TWY", summary, sched, tn_spzo))
             continue
 
         if icao in LIMA_ICAOS:
@@ -1471,36 +1701,49 @@ def build_unified_report():
         ("A3730/26", "RWY 16L/34R", "No disponible para aterrizajes ni despegues. RWY 16R/34L en uso. Salidas por 16R con ascenso en rumbo de RWY y viraje a la derecha directo a JC921.", "Vig: 19/11 18:20 - 22/11 17:30 · Cierre: 12:30-14:30 y 16:00-17:30 LOCAL", "red"),
     ]
 
-    # Procedimientos en superficie SPJC (strip inferior unificado, todos en AZUL con puntos P1-P7 en el mapa)
+    if "A3881/26" in verified_mapped:
+        n_obj = active["A3881/26"]
+        end_local = fmt_local_short(n_obj.get("endDate"))
+        extra_spjc_day.append((
+            "A3881/26", "Calles de rodaje",
+            "TWY L (L5–L7) no disponible para rodaje de aeronaves CAT D y E. RWY 34R disponible para CAT D y E vía TWY F.",
+            f"Hasta {end_local} HL", "Aplicación continua (24 h)", "restriction", "none", [],
+        ))
+
+    # Procedimientos SPJC con referencias P1–P8 en el plano.
     spjc_procs_spec = [
         ("A3523/26", "P1 · TWY L", "Espera 16L en TWY L (L1 no es punto de espera). No cruzar sin autorización ATC.", "Todo el día · Hasta 31/01/27", "blue"),
         ("A2828/26", "P2 · L5 y D (Bidirec.)", "RWY 16L/34R en uso bidireccional: esperar antes de CAT I y reportar RWY libre.", "06:00-18:00 · Hasta 26/11", "blue"),
         ("A2830/26", "P2 · L5 y D (Unidirec.)", "Uso unidireccional oeste a este: esperar antes de CAT I y cruzar antes de reportar libre.", "18:01-05:59 · Hasta 26/11", "blue"),
         ("A2827/26", "P3 · Remolque A-L / F-L7", "Suspende SUP 12/24. Cruce remolque vía A-L y F-L7 esperando antes de CAT I.", "Todo el día · Hasta 26/11", "blue"),
-        ("A3424/26", "P4 · Segregadas 16R / 16L", "RWY 16R solo aterrizajes y RWY 16L solo despegues (exc. emerg./medevac/HEAD).", "06:00-23:59 · Hasta 24/01/27", "blue"),
+        ("A3424/26", "P4 · Segregadas 16R / 16L", "RWY 16R solo aterrizajes y RWY 16L solo despegues (excepto vuelos de emergencia, MEDEVAC, transporte médico y aeronaves de Estado).", "06:00-23:59 · Hasta 24/01/27", "blue"),
         ("A3341/26", "P5 · RWY 16R desde V2", "TORA 2773 m desde V2. Salidas de Plat. 1 que no puedan despegar en V2 notificar GND.", "Todo el día · Hasta 20/01/27", "blue"),
         ("A3527/26", "P6 · Marcas 16L (B,C,D,E,G)", "Señalización puntos de espera 16L no disp. Reportar libre al ingresar total a A o F.", "Todo el día · Hasta 02/02/27", "blue"),
         ("A2863/26", "P7 · TWY L (L5-L7) CAT D/E", "No disponible para rodaje CAT D y E. RWY 34R disponible vía TWY F.", "Todo el día · Hasta 30/11", "blue"),
     ]
     for nid, title, body, tone in (
         ("A3481/26", "P8 · Aterrizajes RWY 16L", "RWY 16L disponible para aterrizajes de todos los vuelos con destino a la plataforma militar o policial.", "blue"),
-        ("A3881/26", "TWY L (L5–L7) · Restricción", "Tramo no disponible para rodaje de aeronaves CAT D y E. RWY 34R disponible para CAT D y E vía TWY F.", "restriction"),
     ):
-        if nid in active:
+        if nid in verified_mapped:
             end_local = fmt_local_short(active[nid].get("endDate"))
             spjc_procs_spec.append((nid, title, body, f"Vigente hasta {end_local} HL", tone))
-    spjc_procs_html = []
-    for nid, title, body, sched, tone in spjc_procs_spec:
-        if nid in active:
-            spjc_procs_html.append(card_link(nid, title, body, sched, tone))
+    spjc_items = spjc_day_items + extra_spjc_day
+    spjc_day_map = render_spjc_day_canvas(active, spjc_bg_uri, spjc_items)
+    spjc_night_map = render_spjc_night_canvas(active, spjc_bg_uri, spjc_night_items)
+    spjc_cards = [(nid, "", body, tone) for nid, _, body, _, _, tone, _, _ in spjc_items + spjc_night_items]
+    spjc_cards.extend(
+        (nid, title, body, tone)
+        for nid, title, body, _, tone in spjc_procs_spec if nid in verified_mapped
+    )
+    spjc_legend = render_surface_cards(active, spjc_cards, today_date, cutoff_local_dt)
 
     # Tarjetas CUSCO SPZO (Pagina 2: Azul=procedimiento, Rojo=cierre superficie, Amarillo=obras/precaución)
     spzo_cards_spec = [
-        ("A3740/26", "RWY 10/28 (Procedimiento)", "Prohibido el giro de 180° en RWY 10/28 para evitar deterioro de la capa asfáltica (reemplaza a A3712/26; no declara cierre de RWY).", f"Vig: {fmt_local_short(active['A3740/26']['startDate'])} - {fmt_local_short(active['A3740/26']['endDate'])} LOCAL · Aplicación continua", "blue") if "A3740/26" in active else None,
-        ("A3707/26", "Parte de TWY C (Cierre)", "Cierre por obras hasta antes de TWY D (superficie cerrada en rojo).", f"Vig: {fmt_local_short(active['A3707/26']['startDate'])} - {fmt_local_short(active['A3707/26']['endDate'])} LOCAL · Aplicación continua", "red") if "A3707/26" in active else None,
-        ("A3711/26", "Inicio de TWY C (Obras / Precaución)", "Precaución por depresión de pavimento al inicio de TWY C (zona señalizada).", f"Vig: {fmt_local_short(active['A3711/26']['startDate'])} - {fmt_local_short(active['A3711/26']['endDate'])} LOCAL · Aplicación continua", "yellow") if "A3711/26" in active else None,
+        ("A3740/26", "RWY 10/28 (Procedimiento)", "Prohibido el giro de 180° en RWY 10/28 para evitar deterioro de la capa asfáltica (reemplaza a A3712/26; no declara cierre de RWY).", f"Vig: {fmt_local_short(active['A3740/26']['startDate'])} - {fmt_local_short(active['A3740/26']['endDate'])} LOCAL · Aplicación continua", "blue") if "A3740/26" in verified_mapped else None,
+        ("A3707/26", "Parte de TWY C (Cierre)", "Cierre por obras hasta antes de TWY D (superficie cerrada en rojo).", f"Vig: {fmt_local_short(active['A3707/26']['startDate'])} - {fmt_local_short(active['A3707/26']['endDate'])} LOCAL · Aplicación continua", "red") if "A3707/26" in verified_mapped else None,
+        ("A3711/26", "Inicio de TWY C (Obras / Precaución)", "Precaución por depresión de pavimento al inicio de TWY C (zona señalizada).", f"Vig: {fmt_local_short(active['A3711/26']['startDate'])} - {fmt_local_short(active['A3711/26']['endDate'])} LOCAL · Aplicación continua", "yellow") if "A3711/26" in verified_mapped else None,
     ]
-    if "A3874/26" in active:
+    if "A3874/26" in verified_mapped:
         n_obj = active["A3874/26"]
         sched = f"Vig: {fmt_local_short(n_obj.get('startDate'))} - {fmt_local_short(n_obj.get('endDate'))} LOCAL"
         spzo_cards_spec.append(("A3874/26", "TWY C (Cierre)", "TWY C cerrada por obras desde la plataforma hasta la intersección con TWY D.", sched, "red"))
@@ -1509,13 +1752,6 @@ def build_unified_report():
         if any(s and s[0] in active for s in spzo_cards_spec + extra_spzo_cards)
         else "Sin afectaciones activas en el área de movimiento SPZO."
     )
-    spzo_cards_html = []
-    for spec in spzo_cards_spec + extra_spzo_cards:
-        if spec:
-            nid, title, body, sched, tone = spec
-            badge = "NUEVO HOY" if is_red_notam(active[nid], today_date, cutoff_local_dt) else None
-            spzo_cards_html.append(card_link(nid, title, body, sched, tone, badge))
-
     # =========================================================================
     # UNIFICAR FILAS DEL MISMO AERODROMO QUE COMPARTEN EL MISMO HORARIO Y VIGENCIA
     # =========================================================================
@@ -1636,7 +1872,7 @@ def build_unified_report():
         raw_msg = html.escape(n_obj.get("icaoMessage", "").strip())
         b_loc = fmt_local(n_obj.get("startDate"))
         c_loc = fmt_local(n_obj.get("endDate"))
-        back_href = "#sec-tabla" if any(r["notam"] == nid for r in verified_table_rows) else ("#sec-spzo" if icao == "SPZO" else "#sec-spjc")
+        back_href = "#sec-tabla" if any(r["notam"] == nid for r in verified_table_rows) else ("#sec-spzo" if icao == "SPZO" else "#sec-spjc-notams")
         red_tag = ' <span class="badge-new">NOVEDAD</span>' if is_red_notam(n_obj, today_date, cutoff_local_dt) else ""
         annex_cards.append(f"""
         <div class="anx-card" id="{anchor_id(nid)}">
@@ -1651,6 +1887,27 @@ def build_unified_report():
     # =========================================================================
     # HTML COMPLETO DEL PDF UNIFICADO
     # =========================================================================
+    spjc_header = f"""
+  <div class="top-hdr">
+    <div class="top-hdr-left">
+      <img src="{logo_uri}" alt="DGAC">
+      <div>
+        <div class="top-title">LIMA · SPJC | Obras, cierres y procedimientos en superficie</div>
+        <div class="top-sub">Área de movimiento vigente al {fecha_larga} · Cada afectación aplica únicamente en sus fechas y horarios publicados (no simultáneas).</div>
+      </div>
+    </div>
+    <div class="top-meta">
+      <div><strong>Fecha:</strong> {fecha_ddmmyy} · <strong>Corte:</strong> {now_local.strftime('%H:%M')} Hora Local</div>
+      <div><strong>Fuente:</strong> CTNAV API (vigencia verificada) · <strong>Base:</strong> AIRAC AIP SUP 34/2025</div>
+    </div>
+  </div>
+    """
+    spjc_map_key = """
+  <div class="legend-bar">
+    <div><span class="dot-r">■ ROJO:</span> cierre (superficie cerrada completa) &nbsp;|&nbsp; <span class="dot-a">● AMARILLO:</span> obras / precaución (puntos aprox.) &nbsp;|&nbsp; <span class="dot-b">CELESTE:</span> procedimientos (trazo en pista completa, punto en ubicación específica) &nbsp;|&nbsp; <span class="dot-restriction">┄ ROJO TENUE:</span> restricción operativa</div>
+    <div>Expresado en <strong>Hora Local (UTC-5)</strong> · Trazado referencial sobre AIRAC AIP SUP 34/2025</div>
+  </div>
+    """
     html_doc = f"""<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -1715,12 +1972,13 @@ def build_unified_report():
   }}
   .top-meta strong {{ color: #0f294a; }}
 
-  /* Layout Pagina 1: SPJC Dia / Noche */
-  .spjc-grid {{
+  /* Planos SPJC en paralelo */
+  .spjc-map-grid {{
     display: grid;
-    grid-template-columns: 1fr 1.04fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
   }}
+  .spjc-notams {{ margin-top: 8px; }}
   .panel {{
     border: 1px solid #cbd5e1;
     border-radius: 5px;
@@ -1761,11 +2019,37 @@ def build_unified_report():
     color: #1e3a8a;
     margin-bottom: 3px;
   }}
-  .procs-grid {{
+  .surface-periods {{
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 4px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3px 8px;
   }}
+  .surface-period-full {{ grid-column: 1 / -1; }}
+  .surface-period h3 {{
+    font-size: 7.2px;
+    color: #334155;
+    margin-bottom: 2px;
+  }}
+  .surface-hour {{
+    font-size: 6.7px;
+    font-weight: 700;
+    color: #334155;
+    margin-bottom: 1px;
+  }}
+  .surface-schedule {{ margin-bottom: 2px; }}
+  .surface-period-full .surface-schedules {{
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px 4px;
+  }}
+  .surface-schedule-wide {{ grid-column: 1 / -1; }}
+  .surface-card-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(143px, 1fr));
+    gap: 2px;
+  }}
+  .mcard-neutral {{ border-left: 3px solid #94a3b8; }}
+  .mcard-neutral .notam-link {{ text-decoration: underline; }}
 
   .mcard {{
     background: #ffffff;
@@ -1777,7 +2061,11 @@ def build_unified_report():
   .mcard-red {{ border-color: #c53929; border-left: 3px solid #c53929; }}
   .mcard-restriction {{ border-color: #fca5a5; border-left: 3px dashed #ef4444; background: #fffafa; }}
   .mcard-yellow {{ border-color: #eab308; border-left: 3px solid #eab308; }}
-  .mcard-blue {{ border-color: #2563eb; border-left: 3px solid #2563eb; background: #eff6ff; }}
+  .mcard-blue {{
+    border-color: {PROCEDURE_MAP_COLOR};
+    border-left: 3px solid {PROCEDURE_MAP_COLOR};
+    background: color-mix(in srgb, {PROCEDURE_MAP_COLOR} 24%, white);
+  }}
   .mcard-head {{
     font-size: 6.7px;
     font-weight: 800;
@@ -1789,7 +2077,7 @@ def build_unified_report():
   }}
   .mcard-red .notam-link, .mcard-restriction .notam-link {{ color: #b91c1c; text-decoration: underline; }}
   .mcard-yellow .notam-link {{ color: #854d0e; text-decoration: underline; }}
-  .mcard-blue .notam-link {{ color: #1d4ed8; text-decoration: underline; }}
+  .mcard-blue .notam-link {{ color: #075985; text-decoration: underline; }}
   .mcard-title {{ color: #0f172a; }}
   .mcard-body {{ font-size: 6.3px; color: #334155; }}
   .mcard-sched {{ font-size: 6.0px; color: #64748b; margin-top: 1.5px; font-weight: 600; }}
@@ -1816,7 +2104,12 @@ def build_unified_report():
     display: block;
     width: 100%;
     height: auto;
-    max-height: 295px;
+  }}
+  @media print {{
+    .spjc-map-grid {{ break-inside: avoid; }}
+    .spjc-map-grid .canvas-svg {{ max-height: 74mm; }}
+    .spjc-notams .procs-strip {{ break-inside: avoid; }}
+    .uleg-box, .mcard {{ break-inside: avoid; }}
   }}
   .spzo-map-wrap {{
     background: #ffffff;
@@ -1927,6 +2220,7 @@ def build_unified_report():
     border-left: 2.5px solid #c53929;
     background: #fffafa;
   }}
+  .uchip-neutral {{ border-color: #94a3b8; background: #f8fafc; }}
   .uchip-restriction {{ border-color: #fca5a5; border-left: 2.5px dashed #ef4444; background: #fffafa; }}
   .uchip-red .notam-link, .uchip-restriction .notam-link {{ color: #b91c1c; text-decoration: underline; font-weight: 800; }}
   .uchip-yellow {{
@@ -1976,7 +2270,8 @@ def build_unified_report():
   .dot-r {{ color: #c53929; font-weight: 800; }}
   .dot-restriction {{ color: #b91c1c; font-weight: 800; }}
   .dot-a {{ color: #facc15; font-weight: 800; }}
-  .dot-b {{ color: #2563eb; font-weight: 800; }}
+  .dot-b {{ color: #075985; font-weight: 800; }}
+  .dot-b::before {{ content: "■ "; color: {PROCEDURE_MAP_COLOR}; }}
 
   /* Pagina 2 tarjetas Cusco mas legibles */
   .spzo-page .mcard {{ padding: 6px 8px; }}
@@ -2113,57 +2408,27 @@ def build_unified_report():
 </head>
 <body>
 
-<!-- ==================== PAGINA 1: LIMA SPJC ==================== -->
 <div class="page" id="sec-spjc">
-  <div class="top-hdr">
-    <div class="top-hdr-left">
-      <img src="{logo_uri}" alt="DGAC">
-      <div>
-        <div class="top-title">LIMA · SPJC | Obras, cierres y procedimientos en superficie</div>
-        <div class="top-sub">Área de movimiento vigente al {fecha_larga} · Cada afectación aplica únicamente en sus fechas y horarios publicados (no simultáneas).</div>
-      </div>
-    </div>
-    <div class="top-meta">
-      <div><strong>Fecha:</strong> {fecha_ddmmyy} · <strong>Corte:</strong> {now_local.strftime('%H:%M')} Hora Local</div>
-      <div><strong>Fuente:</strong> CTNAV API (vigencia verificada) · <strong>Base:</strong> AIRAC AIP SUP 34/2025</div>
-    </div>
-  </div>
-
-  <div class="legend-bar">
-    <div><span class="dot-r">■ ROJO:</span> cierre (superficie cerrada completa) &nbsp;|&nbsp; <span class="dot-a">● AMARILLO:</span> obras / precaución (puntos aprox.) &nbsp;|&nbsp; <span class="dot-b">AZUL:</span> procedimientos (trazo en pista completa, punto en ubicación específica) &nbsp;|&nbsp; <span class="dot-restriction">┄ ROJO TENUE:</span> restricción de rodaje &nbsp;|&nbsp; Clic en cada código NOTAM para texto OACI.</div>
-    <div>Expresado en <strong>Hora Local (UTC-5)</strong> · Trazado referencial sobre AIRAC AIP SUP 34/2025</div>
-  </div>
-
-  <div class="spjc-grid">
-    <!-- BLOQUE DIA -->
+  {spjc_header}
+  {spjc_map_key}
+  <div class="spjc-map-grid">
     <div class="panel">
-      <div class="panel-hdr">
-        <span class="panel-title">DÍA | 07:00 – 19:00 HORA LOCAL</span>
-        <span class="panel-sub">Pistas, calles de rodaje, obras y procedimientos diurnos</span>
-      </div>
-      {render_spjc_day_canvas(active, spjc_bg_uri, spjc_day_items + extra_spjc_day, today_date, cutoff_local_dt)}
+      <div class="panel-hdr"><span class="panel-title">DÍA | 07:00 – 19:00 HORA LOCAL</span></div>
+      {spjc_day_map}
     </div>
-
-    <!-- BLOQUE NOCHE -->
     <div class="panel">
-      <div class="panel-hdr">
-        <span class="panel-title">NOCHE | 19:00 – 07:00 HORA LOCAL</span>
-        <span class="panel-sub">Obras y cierres nocturnos unificados por horario</span>
-      </div>
-      {render_spjc_night_canvas(active, spjc_bg_uri, spjc_night_items, today_date, cutoff_local_dt)}
+      <div class="panel-hdr"><span class="panel-title">NOCHE | 19:00 – 07:00 HORA LOCAL</span></div>
+      {spjc_night_map}
     </div>
   </div>
 
-  <!-- PROCEDIMIENTOS Y LIMITACIONES CONTINUAS SPJC -->
-  <div class="procs-strip">
-    <div class="procs-title">PROCEDIMIENTOS Y RESTRICCIONES EN SUPERFICIE SPJC</div>
-    <div class="procs-grid">
-      {''.join(spjc_procs_html)}
-    </div>
+  <div class="spjc-notams" id="sec-spjc-notams">
+    <h2 class="panel-title">NOTAM DE SUPERFICIE</h2>
+    {spjc_legend}
   </div>
 </div>
 
-<!-- ==================== PAGINA 2: CUSCO SPZO ==================== -->
+<!-- ==================== CUSCO SPZO ==================== -->
 <div class="page spzo-page" id="sec-spzo">
   <div class="top-hdr">
     <div class="top-hdr-left">
@@ -2180,7 +2445,7 @@ def build_unified_report():
   </div>
 
   <div class="legend-bar" style="margin-bottom: 10px;">
-    <div><span class="dot-r">■ ROJO:</span> cierre (superficie cerrada completa) &nbsp;|&nbsp; <span class="dot-a">● AMARILLO:</span> obras / precaución (puntos aprox.) &nbsp;|&nbsp; <span class="dot-b">AZUL:</span> procedimientos (trazo en pista completa, punto en ubicación específica) &nbsp;|&nbsp; <span class="dot-restriction">┄ ROJO TENUE:</span> restricción de rodaje</div>
+    <div><span class="dot-r">■ ROJO:</span> cierre (superficie cerrada completa) &nbsp;|&nbsp; <span class="dot-a">● AMARILLO:</span> obras / precaución (puntos aprox.) &nbsp;|&nbsp; <span class="dot-b">CELESTE:</span> procedimientos (trazo en pista completa, punto en ubicación específica) &nbsp;|&nbsp; <span class="dot-restriction">┄ ROJO TENUE:</span> restricción operativa</div>
     <div>Expresado en <strong>Hora Local (UTC-5)</strong> · Geometría manual referencial sobre AD 2 SPZO 09</div>
   </div>
 
@@ -2191,7 +2456,7 @@ def build_unified_report():
   </div>
 </div>
 
-<!-- ==================== PAGINA 3: TABLA DE OCURRENCIAS OPERACIONALES ==================== -->
+<!-- ==================== TABLA DE OCURRENCIAS OPERACIONALES ==================== -->
 <div class="page" id="sec-tabla">
   <div class="top-hdr">
     <div class="top-hdr-left">
