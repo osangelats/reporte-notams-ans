@@ -255,8 +255,68 @@ def upload_via_apps_script_webhook(file_paths):
     return True
 
 
-def upload_via_drive_api(pdf_path, oauth_config):
-    """Actualiza el PDF del día en su carpeta de Drive mediante OAuth."""
+def limpiar_archivos_antiguos_drive_api(headers, folder_id, today_date, dias_retencion=7, opener=urllib.request.urlopen):
+    """
+    Envía a la papelera de Google Drive (trashed=true) los reportes diarios (YYMMDD REPORTE NOTAMS...)
+    con más de `dias_retencion` días en la carpeta destino cuando se usa la ruta OAuth.
+    Nunca toca archivos maestros (.xlsx, .py, .gs, .md, .json) ni detiene la subida si un archivo
+    histórico ajeno al cliente OAuth devuelve permisos insuficientes.
+    """
+    cutoff_date = today_date - timedelta(days=dias_retencion)
+    pat_report = re.compile(r"^(\d{6})\s+REPORTE NOTAMS.*\.(pdf|txt|gdoc)$", re.IGNORECASE)
+    eliminados = 0
+    page_token = None
+
+    while True:
+        params = {
+            "q": f"'{folder_id}' in parents and name contains 'REPORTE NOTAMS' and trashed = false",
+            "fields": "files(id,name),nextPageToken",
+            "pageSize": 100,
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        query = urllib.parse.urlencode(params)
+        req = urllib.request.Request(f"https://www.googleapis.com/drive/v3/files?{query}", headers=headers)
+        with opener(req, timeout=30) as response:
+            payload = json.load(response)
+
+        for item in payload.get("files", []):
+            fname = str(item.get("name", "")).strip()
+            m = pat_report.match(fname)
+            if not m:
+                continue
+            try:
+                fdate = datetime.strptime(m.group(1), "%y%m%d").date()
+            except ValueError:
+                continue
+            if fdate < cutoff_date:
+                fid = urllib.parse.quote(str(item["id"]), safe="")
+                trash_req = urllib.request.Request(
+                    f"https://www.googleapis.com/drive/v3/files/{fid}?supportsAllDrives=true&fields=id,trashed",
+                    data=json.dumps({"trashed": True}).encode("utf-8"),
+                    headers={**headers, "Content-Type": "application/json; charset=UTF-8"},
+                    method="PATCH",
+                )
+                try:
+                    with opener(trash_req, timeout=30) as tr_resp:
+                        tr_json = json.load(tr_resp)
+                        if tr_json.get("trashed"):
+                            eliminados += 1
+                except Exception as exc:
+                    print(f"  [AVISO] No se pudo enviar a papelera '{fname}' en Drive: {exc}")
+
+        page_token = payload.get("nextPageToken")
+        if not page_token:
+            break
+
+    print(f"Limpieza en Google Drive OAuth (> {dias_retencion} días, corte < {cutoff_date}): {eliminados} reporte(s) enviado(s) a papelera.")
+    return eliminados
+
+
+def upload_via_drive_api(pdf_path, oauth_config, today_date=None):
+    """Actualiza el PDF del día en su carpeta de Drive mediante OAuth y limpia reportes > 7 días."""
     credentials = json.loads(oauth_config)
     folder_id = os.environ.get("DRIVE_FOLDER_ID", "1nKkR6gJD0jCdrYrsA2M1KYnCkifTZnWK").strip()
     token_data = urllib.parse.urlencode({
@@ -313,6 +373,12 @@ def upload_via_drive_api(pdf_path, oauth_config):
         if not json.load(response).get("id"):
             raise RuntimeError("Drive API no confirmó el archivo guardado.")
     print(f"Google Drive confirmó la subida directa de {name}")
+
+    ref_date = today_date or datetime.now(LIMA_TZ).date()
+    try:
+        limpiar_archivos_antiguos_drive_api(headers, folder_id, ref_date, dias_retencion=7)
+    except Exception as exc:
+        print(f"  [AVISO] La limpieza OAuth posterior a la subida no pudo completarse: {exc}")
 
 
 def limpiar_archivos_antiguos(today_date, dias_retencion=7):
@@ -3238,7 +3304,7 @@ def build_unified_report(cutoff_utc=None, target_date_utc=None, history_fetcher=
 
     drive_oauth = os.environ.get("DRIVE_OAUTH_JSON", "").strip()
     if drive_oauth:
-        upload_via_drive_api(local_pdf, drive_oauth)
+        upload_via_drive_api(local_pdf, drive_oauth, today_date=today_date)
     elif not upload_via_apps_script_webhook([(local_pdf, "application/pdf")]):
         if os.environ.get("GITHUB_ACTIONS") == "true":
             raise RuntimeError("No se configuró un destino de Drive para el PDF.")

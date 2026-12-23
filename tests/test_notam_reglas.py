@@ -325,6 +325,48 @@ class TestNotamAcceptanceRules(unittest.TestCase):
             for png_p in trace["png_outputs"]:
                 self.assertTrue(Path(png_p).is_file())
 
+    def test_07_drive_oauth_cleanup_only_trashes_daily_reports_older_than_7_days(self):
+        """Limpieza OAuth (>7 días) envía a papelera solo YYMMDD REPORTE NOTAMS... vencidos y preserva maestros y recientes."""
+        import io
+        trashed_ids = []
+
+        sample_files = [
+            {"id": "old_1", "name": "261202 REPORTE NOTAMS ANS.pdf"},
+            {"id": "old_2", "name": "261215 REPORTE NOTAMS ANS.pdf"},
+            {"id": "border_keep", "name": "261216 REPORTE NOTAMS ANS.pdf"},
+            {"id": "today_keep", "name": "261223 REPORTE NOTAMS ANS.pdf"},
+            {"id": "master_xlsx", "name": "REPORTE NOTAMS ANS.xlsx"},
+            {"id": "backup_xlsx", "name": "REPORTE NOTAMS ANS_backup_261019.xlsx"},
+            {"id": "catalog_xlsx", "name": "Indicadores de Lugar CTNAV.xlsx"},
+        ]
+
+        class FakeResp:
+            def __init__(self, obj):
+                self._buf = io.BytesIO(json.dumps(obj).encode("utf-8"))
+            def read(self, *a):
+                return self._buf.read(*a)
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def fake_opener(req, timeout=30):
+            if req.get_method() == "GET":
+                return FakeResp({"files": sample_files})
+            if req.get_method() == "PATCH":
+                fid = req.full_url.split("/files/")[1].split("?")[0]
+                body = json.loads(req.data.decode("utf-8"))
+                self.assertEqual(body, {"trashed": True})
+                trashed_ids.append(fid)
+                return FakeResp({"id": fid, "trashed": True})
+            raise AssertionError(f"Unexpected method {req.get_method()}")
+
+        count = core.limpiar_archivos_antiguos_drive_api(
+            {"Authorization": "Bearer test"}, "folder123", date(2026, 12, 23), dias_retencion=7, opener=fake_opener
+        )
+        self.assertEqual(count, 2)
+        self.assertEqual(trashed_ids, ["old_1", "old_2"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
