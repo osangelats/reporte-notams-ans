@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
+.venv/
+output/
 *_reporte_unificado.html
 REPORTE NOTAMS/*.pdf
 REPORTE NOTAMS/*.txt
