@@ -1497,7 +1497,8 @@ def translate_icao_to_spanish(n_obj, cutoff_utc=None, for_table=True):
     )
     if m_twy:
         surf_raw, ident, b1, b2, tail = m_twy.groups()
-        seg = re.sub(r"\b(?:TO|AND)\b", "y", ident.strip().replace(" BTN ", " entre "))
+        seg = re.sub(r"\bCLSD\b", "", ident, flags=re.IGNORECASE)
+        seg = re.sub(r"\s+", " ", re.sub(r"\b(?:TO|AND)\b", "y", seg.strip().replace(" BTN ", " entre "))).strip()
         surface = "Puerta de transferencia" if surf_raw.startswith("GATE") else "TWY"
         plural = "," in seg or " y " in seg.lower()
         adj = "cerradas" if plural else "cerrada"
